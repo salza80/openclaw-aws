@@ -20,6 +20,9 @@ const mocks = vi.hoisted(() => ({
   parameters: vi.fn(),
   ssm: vi.fn(),
   sourceRead: vi.fn(),
+  ownership: vi.fn(),
+  lookup: vi.fn(),
+  local: vi.fn(),
 }));
 vi.mock('../../src/cli/utils/config.js', () => ({
   getConfigRoot: () => mocks.root,
@@ -43,6 +46,7 @@ vi.mock('../../src/aws/target.js', async (importOriginal) => ({
 }));
 vi.mock('../../src/aws/recovery-source.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
+  inspectSourceAccess: async () => [],
   inspectRecoverySource: (...args: unknown[]) => mocks.sourceRead(...args),
 }));
 vi.mock('../../src/aws/archive-deletion.js', () => ({
@@ -50,8 +54,15 @@ vi.mock('../../src/aws/archive-deletion.js', () => ({
   assertArchiveDeletionCurrent: (...args: unknown[]) => mocks.current(...args),
   deleteArchivedStack: (...args: unknown[]) => mocks.remove(...args),
   auditArchivedCompute: (...args: unknown[]) => mocks.audit(...args),
-  deleteArchivedParameters: (...args: unknown[]) => mocks.parameters(...args),
 }));
+vi.mock('../../src/operations/hosting-ownership.js', () => ({ inspectInstallation: mocks.local }));
+vi.mock('../../src/aws/deployment-ownership.js', async (original) => ({
+  ...(await original<object>()),
+  inspectOwnedHost: mocks.ownership,
+  lookupHostingStack: mocks.lookup,
+  verifyStackOwner: async () => 'CREATE_COMPLETE',
+}));
+vi.mock('../../src/aws/credential-cleanup.js', () => ({ cleanupCredentials: mocks.parameters }));
 vi.mock('../../src/aws/ssm.js', () => ({ executeSsm: (...args: unknown[]) => mocks.ssm(...args) }));
 vi.mock('../../src/operations/vault.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -151,6 +162,20 @@ beforeEach(() => {
       },
     ],
   };
+  mocks.lookup.mockResolvedValue({ StackId: source.stackId, StackStatus: 'CREATE_COMPLETE' });
+  mocks.local.mockResolvedValue({
+    plan: {
+      owner: {
+        id: backupId,
+        name: 'alpha',
+        kind: 'fresh',
+        partition: 'aws',
+        account: target.account,
+        region: target.region,
+      },
+      deletion: mocks.deletion,
+    },
+  });
   mocks.verify.mockImplementation(async () => {
     mocks.events.push('verify');
     return { verified: true };
@@ -240,6 +265,15 @@ const plan = () => planArchive(ctx, { vaultUri: backupVault.uri, operationId: ba
 describe('complete archive application workflow', () => {
   it('persists a whole-host recovery point and native commitment before deleting the source exactly once', async () => {
     const output = await createArchive(ctx, await plan());
+    expect(mocks.create.mock.calls[0][1].expectedSource).toEqual({
+      stackId: backupSource.stackId,
+      instanceId: backupSource.instanceId,
+      roleId: 'AROATESTHOSTROLE000001',
+    });
+    const { ownershipJournal } = await import('../../src/operations/ownership-record.js');
+    expect(await ownershipJournal('teardowns', backupId).read('intent')).toMatchObject({
+      archiveId: backupId,
+    });
     expect(output).toMatchObject({
       recordedPhase: 'archived',
       pointId: backupId,
@@ -288,6 +322,7 @@ describe('complete archive application workflow', () => {
       region: 'eu-central-1',
     });
     expect(output.recordedPhase).toBe('archived');
+    expect(mocks.local).toHaveBeenCalledOnce();
     expect(mocks.create).toHaveBeenCalledOnce();
     expect(mocks.events.filter((e) => e === 'host-commit')).toHaveLength(1);
     expect(mocks.remove).toHaveBeenCalledTimes(2);
@@ -310,4 +345,25 @@ describe('complete archive application workflow', () => {
       inspectArchive({ vaultUri: backupVault.uri, operationId: backupId, region: 'eu-central-1' }),
     ).resolves.toMatchObject({ recordedPhase: 'verified-held' });
   });
+});
+
+it('rejects changed ownership before capture and refuses to use a forged archive owner', async () => {
+  const approved = await plan();
+  mocks.ownership.mockRejectedValueOnce(Error('foreign parameter'));
+  await expect(createArchive(ctx, approved)).rejects.toThrow(/foreign/);
+  await expect(
+    createArchive(ctx, { ...approved, owner: { ...approved.owner, account: '000000000000' } }),
+  ).rejects.toThrow(/target/);
+  expect(mocks.create).not.toHaveBeenCalled();
+  expect(mocks.remove).not.toHaveBeenCalled();
+});
+it('resumes credential work after host deletion without another teardown', async () => {
+  mocks.parameters.mockRejectedValueOnce(Error('uncertain credentials'));
+  await expect(createArchive(ctx, await plan())).rejects.toThrow(/uncertain/);
+  mocks.lookup.mockResolvedValue(undefined);
+  await resumeArchive({ vaultUri: backupVault.uri, operationId: backupId, region: 'eu-central-1' });
+  expect(mocks.local).toHaveBeenCalledOnce();
+  expect(mocks.remove).toHaveBeenCalledOnce();
+  expect(mocks.parameters).toHaveBeenCalledTimes(2);
+  expect(mocks.create).toHaveBeenCalledOnce();
 });

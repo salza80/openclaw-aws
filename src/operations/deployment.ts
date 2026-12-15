@@ -1,3 +1,4 @@
+import { ownershipJournal } from './ownership-record.js';
 import { beginCreation } from './creation.js';
 import { execa } from 'execa';
 import crypto from 'node:crypto';
@@ -373,7 +374,16 @@ async function provisionDeployment(
   const cdkAppPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../cdk/app.js');
   const outputsFile = resolveOutputsPath(ctx.name);
   try {
+    const seed = restore ? ownershipJournal('recovery-seeds', restore.operationId) : undefined;
     if (!restore) creation = await beginCreation(ctx, names, team?.operationId);
+    else
+      await seed!.create('intent', {
+        id: restore.operationId,
+        name: ctx.name,
+        account: ctx.target.account,
+        region: ctx.target.region,
+        partition: ctx.target.arn.split(':')[1],
+      });
     const gatewayToken = crypto.randomBytes(24).toString('hex');
     privateValues.add(gatewayToken);
     await storeCredential(
@@ -396,6 +406,7 @@ async function provisionDeployment(
         creation,
       );
     }
+    await seed?.create('reserved', { name: names[0] });
     let dispatched = false;
     options.progress?.(
       restore
@@ -409,6 +420,10 @@ async function provisionDeployment(
           if (creation) {
             await requireAbsent();
             if (!dispatched) await creation.record('deploy', { stackName: config.stack.name });
+            dispatched = true;
+          }
+          if (seed && !dispatched) {
+            await seed.create('deploy', { stackName: config.stack.name });
             dispatched = true;
           }
           return execa(
@@ -439,8 +454,11 @@ async function provisionDeployment(
       ctx.target,
     );
     const verified = await creation?.confirm();
-    options.progress?.('Confirming SSM access...');
-    await confirmDeploymentAccess(config, ctx.target);
+    const confirmAccess = async () => {
+      options.progress?.('Confirming SSM access...');
+      await confirmDeploymentAccess(config, ctx.target);
+    };
+    if (!restore) await confirmAccess();
     if (!fs.existsSync(outputsFile)) {
       if (restore)
         throw new AWSError('Restore target outputs are missing; the Gateway remains masked');
@@ -467,6 +485,8 @@ async function provisionDeployment(
           'Restore target outputs do not match the live AWS identity; the Gateway remains masked',
         );
     }
+    await seed?.create('host', { stackId: outputs.DeploymentId, instanceId: outputs.InstanceId });
+    if (restore) await confirmAccess();
     recordDeploymentState(
       ctx,
       {

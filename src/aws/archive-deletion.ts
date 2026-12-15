@@ -9,7 +9,7 @@ import {
 } from '@aws-sdk/client-cloudformation';
 import { EC2Client, DescribeInstancesCommand, DescribeVolumesCommand } from '@aws-sdk/client-ec2';
 import { IAMClient, GetRoleCommand, GetInstanceProfileCommand } from '@aws-sdk/client-iam';
-import { SSMClient, DescribeParametersCommand, DeleteParameterCommand } from '@aws-sdk/client-ssm';
+import { SSMClient, DescribeParametersCommand } from '@aws-sdk/client-ssm';
 import { awsClientConfig, type AwsTarget } from './target.js';
 import {
   removeSourceRecoveryAccess,
@@ -254,8 +254,12 @@ async function roleIdentity(target: AwsTarget, source: RecoverySource) {
 /** Only the archive operation calls this, after a committed verified recovery
  * point, a fresh native teardown certificate, and independent remote intent.
  */
-export async function deleteArchivedStack(target: AwsTarget, plan: ArchiveDeletionPlan) {
-  return deleteOwnedStack(target, plan);
+export async function deleteArchivedStack(
+  target: AwsTarget,
+  plan: ArchiveDeletionPlan,
+  auxiliary?: string[],
+) {
+  return deleteOwnedStack(target, plan, auxiliary);
 }
 
 /** Call under the deployment lock after the approved resource inventory is revalidated. */
@@ -362,31 +366,5 @@ export async function auditArchivedCompute(target: AwsTarget, plan: ArchiveDelet
   } finally {
     cf.destroy();
     ec2.destroy();
-  }
-}
-export async function deleteArchivedParameters(target: AwsTarget, plan: ArchiveDeletionPlan) {
-  await auditArchivedCompute(target, plan);
-  const current = await archiveParameters(target, plan.deploymentName);
-  if (current.some((p) => !plan.parameters.some((saved) => isDeepStrictEqual(saved, p))))
-    throw new Error('Source credential ownership changed; nothing was deleted');
-  const gateway = `/openclaw/${plan.deploymentName}/gateway-token`;
-  if (current.some((p) => p.name !== gateway) && !current.some((p) => p.name === gateway))
-    throw new Error('Source credential namespace reservation is missing; nothing was deleted');
-  const client = new SSMClient(awsClientConfig(target));
-  try {
-    for (const item of [
-      ...current.filter((p) => p.name !== gateway),
-      ...current.filter((p) => p.name === gateway),
-    ]) {
-      try {
-        await client.send(new DeleteParameterCommand({ Name: item.name }), {
-          abortSignal: AbortSignal.timeout(30000),
-        });
-      } catch (error) {
-        if (!(error instanceof Error) || error.name !== 'ParameterNotFound') throw error;
-      }
-    }
-  } finally {
-    client.destroy();
   }
 }

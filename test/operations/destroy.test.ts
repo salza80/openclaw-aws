@@ -339,3 +339,9 @@ it.each([[], [names[1], '/openclaw/alpha/providers/anthropic-api-key/api-key']])
     expect(mocks.deleteStack).not.toHaveBeenCalled();
   },
 );
+it('does not use a creation receipt to replay independent archive cleanup', async () => {
+  await createEvidence();
+  await ownershipJournal('teardowns', backupId).create('archive', { ownerId: backupId });
+  await expect(prepareDestroy({ orphan: backupId })).rejects.toThrow(/archive resume/);
+  expect(deleted).toEqual([]);
+});

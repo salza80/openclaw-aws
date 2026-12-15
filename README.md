@@ -121,3 +121,12 @@ SSM deletion accepts a name without a version condition. An inventory check cann
 A missing stack never automatically deletes credentials. To review leftovers, run `openclaw-aws destroy --orphan <operation-uuid>` in the original working directory. Use the UUID from the review or inspect the nonsecret intent in `.openclaw-aws/creations/<uuid>`. This path also works before a configuration was saved. It requires evidence that CDK was never dispatched or that the original stack, host and disk are gone. It cannot remove a host. Type **CLEAN UP** only after reviewing the target. Preserve `.openclaw-aws/teardowns` for retries.
 
 If a delete response was lost, retry orphan review to verify the remaining inventory. An unresolved intent with the parameter still present stops automatic cleanup. Inspect CloudTrail, SSM ownership and the original operation with an AWS administrator before further action. Never remove the journal to force a retry. Independent vaults, keys and shared infrastructure can continue to incur charges.
+
+### Live acceptance checklist for ownership changes
+
+[Issue #44](https://github.com/salza80/openclaw-aws/issues/44) requires its own approved disposable account, region, names and resource types, spend cap, deadline and cleanup scope. Keep it open until evidence is recorded.
+
+- Record redacted inventories before and after each scenario. Never include secret values or session tokens.
+- Verify single and mixed-provider teams, interrupted creation, orphan review, and refusal of same-name replacements and ambiguous bulk targets.
+- Archive a disposable host, resume from an empty directory and verify restore and clone cleanup. Confirm foreign resources remain unchanged.
+- Account for all stacks, reviews, EC2 hosts, disks, role policies, networking, logs and parameters. Record retained vaults, key versions and costs. Purge only resources explicitly authorized for removal. Report unrun cases separately.

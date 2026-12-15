@@ -49,10 +49,35 @@ import {
   assertArchiveDeletionCurrent,
   deleteArchivedStack,
   auditArchivedCompute,
-  deleteArchivedParameters,
 } from '../../src/aws/archive-deletion.js';
 import { backupSource } from '../helpers/fixtures/backup.js';
 import { testTarget } from '../helpers/fixtures/command-context.js';
+import { cleanupCredentials } from '../../src/aws/credential-cleanup.js';
+import { creationTags } from '../../src/aws/creation-tags.js';
+const owner = {
+  id: '11111111-1111-1111-1111-111111111111',
+  name: 'alpha',
+  account: testTarget.account,
+  region: 'eu-central-1',
+  kind: 'fresh' as const,
+  partition: 'aws',
+};
+const progress = new Map<string, object>();
+async function deleteArchivedParameters(
+  target: typeof testTarget,
+  deletion: Awaited<ReturnType<typeof planArchiveDeletion>>,
+) {
+  await cleanupCredentials(
+    target,
+    { kind: 'host', owner, deletion },
+    {
+      read: async (k) => progress.get(k),
+      create: async (k, v) => {
+        progress.set(k, v);
+      },
+    },
+  );
+}
 const target = { ...testTarget, region: 'eu-central-1' };
 const volumeId = 'vol-0123456789abcdef0';
 let status: string;
@@ -67,6 +92,7 @@ let parameters: {
 let volumeGone: boolean;
 beforeEach(() => {
   vi.clearAllMocks();
+  progress.clear();
   status = 'CREATE_COMPLETE';
   volumeGone = false;
   template = {
@@ -81,6 +107,14 @@ beforeEach(() => {
   }));
   mocks.cf.mockImplementation(async (command) => {
     if (command.constructor.name === 'GetTemplateCommand') return { TemplateBody: template };
+    if (
+      command.constructor.name === 'DescribeStacksCommand' &&
+      command.input.StackName === backupSource.stackName &&
+      status === 'DELETE_COMPLETE'
+    )
+      throw Object.assign(Error('Stack with id OpenclawStack-alpha does not exist'), {
+        name: 'ValidationError',
+      });
     if (command.constructor.name === 'DescribeStacksCommand')
       return { Stacks: [{ StackId: backupSource.stackId, StackStatus: status }] };
     if (command.constructor.name === 'DeleteStackCommand') {
@@ -131,6 +165,13 @@ beforeEach(() => {
       : { InstanceProfile: { InstanceProfileId: backupSource.profile.id } },
   );
   mocks.ssm.mockImplementation(async (command) => {
+    if (command.constructor.name === 'ListTagsForResourceCommand')
+      return {
+        TagList: Object.entries(creationTags(owner.name, owner.id)).map(([Key, Value]) => ({
+          Key,
+          Value,
+        })),
+      };
     if (command.constructor.name === 'DescribeParametersCommand') return { Parameters: parameters };
     if (command.constructor.name === 'DeleteParameterCommand') {
       parameters = parameters.filter((p) => p.Name !== command.input.Name);
@@ -267,7 +308,7 @@ describe('owned archive AWS teardown', () => {
     status = 'DELETE_COMPLETE';
     volumeGone = true;
     parameters[0].Version++;
-    await expect(deleteArchivedParameters(target, approved)).rejects.toThrow(/ownership changed/);
+    await expect(deleteArchivedParameters(target, approved)).rejects.toThrow(/inventory changed/);
     mocks.ec2.mockRejectedValueOnce(
       Object.assign(new Error('denied'), { name: 'AccessDeniedException' }),
     );

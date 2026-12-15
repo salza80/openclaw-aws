@@ -1,8 +1,10 @@
 import { ownershipJournal } from './ownership-record.js';
 import { randomUUID } from 'node:crypto';
-import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
-import { ListTagsForResourceCommand, SSMClient } from '@aws-sdk/client-ssm';
-import { awsClientConfig } from '../aws/target.js';
+import {
+  lookupHostingStack,
+  verifyParameterTags,
+  verifyStackOwner,
+} from '../aws/deployment-ownership.js';
 import { archiveParameters, planArchiveDeletion } from '../aws/archive-deletion.js';
 import { inspectCreatedSource } from '../aws/recovery-source.js';
 import { partition } from '../aws/vault-security.js';
@@ -36,30 +38,10 @@ export async function beginCreation(
     tags,
     record,
     async confirm() {
-      let stackId: string;
-      const client = new CloudFormationClient(awsClientConfig(ctx.target));
-      try {
-        const result = await client.send(
-          new DescribeStacksCommand({ StackName: intent.stackName }),
-          {
-            abortSignal: AbortSignal.timeout(30000),
-          },
-        );
-        const stack = result.Stacks?.[0];
-        if (
-          !stack?.StackId?.startsWith(
-            `arn:${intent.partition}:cloudformation:${intent.region}:${intent.account}:stack/${intent.stackName}/`,
-          ) ||
-          stack.StackStatus !== 'CREATE_COMPLETE' ||
-          Object.entries(tags).some(
-            ([Key, Value]) => !stack.Tags?.some((t) => t.Key === Key && t.Value === Value),
-          )
-        )
-          throw new Error('Fresh stack ownership is unconfirmed');
-        stackId = stack.StackId;
-      } finally {
-        client.destroy();
-      }
+      const owner = { ...intent, kind: 'fresh' as const };
+      const stackId = (await lookupHostingStack(ctx.target, ctx.name))?.StackId;
+      if (!stackId || (await verifyStackOwner(ctx.target, owner, stackId)) !== 'CREATE_COMPLETE')
+        throw new Error('Fresh stack ownership is unconfirmed');
       await record('stack', { stackId });
       const source = await inspectCreatedSource(ctx, stackId);
       const plan = await planArchiveDeletion(ctx.target, ctx.name, source);
@@ -68,23 +50,7 @@ export async function beginCreation(
         plan.parameters.some((p) => !names.includes(p.name) || p.version !== 1)
       )
         throw new Error('Fresh credential inventory changed');
-      const ssm = new SSMClient(awsClientConfig(ctx.target));
-      try {
-        for (const name of names) {
-          const result = await ssm.send(
-            new ListTagsForResourceCommand({ ResourceType: 'Parameter', ResourceId: name }),
-            { abortSignal: AbortSignal.timeout(30000) },
-          );
-          if (
-            Object.entries(tags).some(
-              ([Key, Value]) => !result.TagList?.some((t) => t.Key === Key && t.Value === Value),
-            )
-          )
-            throw new Error('Fresh parameter ownership is unconfirmed');
-        }
-      } finally {
-        ssm.destroy();
-      }
+      await verifyParameterTags(ctx.target, owner, plan.parameters, stackId);
       await record('verified', plan);
       return source;
     },

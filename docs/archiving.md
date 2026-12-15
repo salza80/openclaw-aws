@@ -39,3 +39,9 @@ Inspection separates recorded progress from fresh host observation; unreachable 
 ## Validation scope
 
 Local/native conformance, failure/retry tests, packaging, review and CI are the implementation gates. Cost-incurring AWS acceptance is deferred to [the final integrated validation campaign](https://github.com/salza80/openclaw-aws/issues/28), together with the other merged features. Local fixtures and metadata discovery do not prove that final live drill passed.
+
+## Ownership checks and interrupted deletion
+
+Start an archive from the original project directory. Keep the vault URI, region, account, recovery key reference and archive UUID independently. The operator needs the stack, IAM, EC2 and SSM metadata permissions listed in the [ownership guide](../README.md#fresh-deployment-ownership) plus versioned vault reads and conditional writes. The vault records the original creation or recovery identity, stack ARN, role, instance profile, instance, root volume and parameter metadata. It never needs a plaintext credential for the deletion inventory.
+
+After teardown commitment, use `archive resume` with that vault and UUID, even on a clean client. Exclusive per-credential records in the vault allow a lost reply to be reconciled after verified removal. A replacement stack, changed key, retained disk or uncertain delete stops progress. Preserve the vault and review the original operation with an AWS administrator. A missing stack alone cannot authorize removing parameters. Avoid concurrent writers because SSM cannot enforce a version condition during deletion.

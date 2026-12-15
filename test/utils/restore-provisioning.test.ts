@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { GetParametersByPathCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { makeCommandContext } from '../helpers/fixtures/command-context.js';
 const mocks = vi.hoisted(() => ({
+  seed: vi.fn(),
   status: vi.fn(),
   ssm: vi.fn(),
   close: vi.fn(),
@@ -165,6 +166,12 @@ describe('inactive restore provisioning', () => {
       expect.objectContaining({ stackId }),
       { newlyCreated: true, clonedFrom: { operationId: restore.operationId, pointId } },
     );
+    expect(mocks.seed.mock.calls.map(([key]) => key)).toEqual([
+      'intent',
+      'reserved',
+      'deploy',
+      'host',
+    ]);
     const writes = mocks.ssm.mock.calls
       .map(([command]) => command)
       .filter((command) => command instanceof PutParameterCommand);
@@ -181,6 +188,12 @@ describe('inactive restore provisioning', () => {
       id: stackId,
       restored: true,
     });
+    expect(mocks.seed.mock.calls.map(([key]) => key)).toEqual([
+      'intent',
+      'reserved',
+      'deploy',
+      'host',
+    ]);
     const writes = mocks.ssm.mock.calls
       .map(([command]) => command)
       .filter((command) => command instanceof PutParameterCommand);
@@ -372,4 +385,15 @@ it('does not deploy over a stack appearing during reservation', async () => {
     deployDeployment(ctx, { apiProvider: 'anthropic-api-key', apiKey: 'private-one' }),
   ).rejects.toThrow(/already exists/);
   expect(mocks.execa).toHaveBeenCalledTimes(1);
+});
+
+vi.mock('../../src/operations/ownership-record.js', () => ({
+  ownershipJournal: () => ({ create: mocks.seed }),
+}));
+it('pins a verified recovery target before waiting for SSM', async () => {
+  const { waitForSSM } = await import('../../src/cli/utils/aws.js');
+  vi.mocked(waitForSSM).mockResolvedValueOnce(false);
+  await expect(provisionRestoreTarget(ctx, { restore }, vi.fn())).rejects.toThrow();
+  expect(mocks.seed).toHaveBeenCalledWith('host', { stackId, instanceId: 'i-target' });
+  expect(mocks.state).not.toHaveBeenCalled();
 });
