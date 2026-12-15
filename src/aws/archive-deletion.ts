@@ -124,7 +124,9 @@ export async function archiveParameters(
           !item.ARN ||
           item.ARN !==
             `arn:${target.arn.split(':')[1]}:ssm:${target.region}:${target.account}:parameter${item.Name}` ||
+          !Number.isSafeInteger(item.Version) ||
           !item.Version ||
+          item.Version < 1 ||
           !item.LastModifiedDate ||
           result.some((p) => p.name === item.Name)
         )
@@ -138,6 +140,8 @@ export async function archiveParameters(
       }
       if (result.length > 100)
         throw new Error('Archive credential namespace exceeds its supported bound');
+      if (page.NextToken !== undefined && (!page.NextToken || typeof page.NextToken !== 'string'))
+        throw new Error('Invalid parameter pagination');
       next = page.NextToken;
       if (next && tokens.has(next)) throw new Error('Archive credential inventory repeated a page');
       if (next) tokens.add(next);
@@ -151,6 +155,7 @@ export async function planArchiveDeletion(
   target: AwsTarget,
   deploymentName: string,
   source: RecoverySource,
+  options: { allowStopped?: boolean } = {},
 ): Promise<ArchiveDeletionPlan> {
   const ec2 = new EC2Client(awsClientConfig(target));
   try {
@@ -163,7 +168,8 @@ export async function planArchiveDeletion(
     const volumeId = disks?.[0]?.Ebs?.VolumeId;
     if (
       host?.InstanceId !== source.instanceId ||
-      host.State?.Name !== 'running' ||
+      (host.State?.Name !== 'running' &&
+        !(options.allowStopped && host.State?.Name === 'stopped')) ||
       host.IamInstanceProfile?.Arn !== source.profile.arn ||
       disks?.length !== 1 ||
       disks[0].DeviceName !== host.RootDeviceName ||
