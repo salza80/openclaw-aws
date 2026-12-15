@@ -1,6 +1,5 @@
+import { ownershipJournal } from './ownership-record.js';
 import { randomUUID } from 'node:crypto';
-import path from 'node:path';
-import { open } from 'node:fs/promises';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { ListTagsForResourceCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { awsClientConfig } from '../aws/target.js';
@@ -8,10 +7,7 @@ import { archiveParameters, planArchiveDeletion } from '../aws/archive-deletion.
 import { inspectCreatedSource } from '../aws/recovery-source.js';
 import { partition } from '../aws/vault-security.js';
 import { creationTags } from '../aws/creation-tags.js';
-import { getConfigRoot } from '../cli/utils/config.js';
 import type { CommandContext } from '../cli/utils/context.js';
-import { assertDirectoryChain } from '../openclaw/restore-layout.js';
-import { createPrivateControlRecord } from '../openclaw/model-journal.js';
 
 export async function beginCreation(
   ctx: CommandContext,
@@ -21,11 +17,7 @@ export async function beginCreation(
   if (ctx.config.stack.name !== `OpenclawStack-${ctx.name}`)
     throw new Error('Deployment name and stack name do not match');
   const tags = creationTags(ctx.name, id);
-  const root = getConfigRoot();
-  const directory = path.join(root, 'creations', id);
-  await assertDirectoryChain(directory, root, true);
-  const record = (key: string, value: object) =>
-    createPrivateControlRecord(path.join(directory, key + '.json'), value);
+  const record = ownershipJournal('creations', id).create;
   const intent = {
     id,
     name: ctx.name,
@@ -37,14 +29,6 @@ export async function beginCreation(
     names,
   };
   await record('intent', intent);
-  for (const parent of [path.dirname(directory), root]) {
-    const handle = await open(parent, 'r');
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-  }
   if ((await archiveParameters(ctx.target, ctx.name)).length)
     throw new Error('Target deployment SSM parameters already exist');
   return {

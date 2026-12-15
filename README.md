@@ -113,3 +113,11 @@ In addition to provisioning permissions, the operator needs SSM parameter metada
 Use the generated stack name `OpenclawStack-<deployment>`. The CLI checks stack absence immediately before CDK deployment. Keep other writers out of the selected stack and parameter namespace during provisioning. Independent AWS writes can race a preflight check.
 
 SSM deletion accepts a name without a version condition. An inventory check cannot make deletion atomic. Restrict permission to retag, delete and recreate managed parameters, and exclude other writers during cleanup. If a delete response is lost, preserve the private operation journal. An outstanding delete with a still-visible name requires inspection before further cleanup.
+
+### Destroy and interrupted cleanup
+
+`openclaw-aws destroy --name personal` deletes instance data without a backup. Use archive to retain work. The review identifies the account, region, original stack, host resources, operation ID and parameter names. Use `--delete-config` to remove an unchanged configuration after successful cleanup. Otherwise the local configuration stays. `--all` reviews all configured targets before asking for **DESTROY ALL**. Each target is rechecked under lock. A later failure stops the batch and reports completed targets. `--force` skips only a single host prompt.
+
+A missing stack never automatically deletes credentials. To review leftovers, run `openclaw-aws destroy --orphan <operation-uuid>` in the original working directory. Use the UUID from the review or inspect the nonsecret intent in `.openclaw-aws/creations/<uuid>`. This path also works before a configuration was saved. It requires evidence that CDK was never dispatched or that the original stack, host and disk are gone. It cannot remove a host. Type **CLEAN UP** only after reviewing the target. Preserve `.openclaw-aws/teardowns` for retries.
+
+If a delete response was lost, retry orphan review to verify the remaining inventory. An unresolved intent with the parameter still present stops automatic cleanup. Inspect CloudTrail, SSM ownership and the original operation with an AWS administrator before further action. Never remove the journal to force a retry. Independent vaults, keys and shared infrastructure can continue to incur charges.

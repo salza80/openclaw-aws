@@ -206,11 +206,17 @@ export async function ensureRecoveryStack(
   }
 }
 
+export interface PolicyCleanupOptions {
+  requirePresent?: boolean;
+  signal?: AbortSignal;
+  pollMs?: number;
+  review?: { mode: 'inspect'; inventory: string[] } | { mode: 'apply'; inventory: string[] };
+}
 /** Delete only a separately owned IAM-policy stack; never the vault or source resources. */
 export function removeRecoveryAccessStack(
   target: AwsTarget,
   plan: { stackName: string; identity: string; roleName: string },
-  options: { signal?: AbortSignal; pollMs?: number } = {},
+  options: PolicyCleanupOptions = {},
 ) {
   return removeOwnedRolePolicyStack(target, { ...plan, kind: 'recovery-access' }, options);
 }
@@ -224,7 +230,7 @@ export async function removeOwnedRolePolicyStack(
     identity: string;
     roleName: string;
   },
-  options: { signal?: AbortSignal; pollMs?: number } = {},
+  options: PolicyCleanupOptions = {},
 ) {
   const signal = options.signal
     ? AbortSignal.any([options.signal, AbortSignal.timeout(10 * 60 * 1000)])
@@ -232,7 +238,10 @@ export async function removeOwnedRolePolicyStack(
   const client = new CloudFormationClient(awsClientConfig(target));
   try {
     const stack = await describe(client, plan.stackName, signal);
+    if (!stack && options.requirePresent)
+      throw new Error('Inline policy has no verified auxiliary stack');
     if (!stack) return;
+    if (options.review && !stack.StackStatus) throw new Error('Auxiliary stack status is missing');
     const reviewOnly = stack.StackStatus === 'REVIEW_IN_PROGRESS';
     if (reviewOnly) assertRecoveryStackIdentity(stack, target, plan);
     else assertRecoveryStack(stack, target, plan);
@@ -327,6 +336,13 @@ export async function removeOwnedRolePolicyStack(
           'Recovery access stack contains unexpected resources; automatic removal refused',
         );
     }
+    const ids = [stack.StackId!, ...reviews.filter((value): value is string => !!value)];
+    if (options.review?.mode === 'inspect') {
+      options.review.inventory.push(...ids);
+      return;
+    }
+    if (options.review && ids.some((id) => !options.review!.inventory.includes(id)))
+      throw new Error('Unreviewed auxiliary policy identity');
     if (stack.StackStatus !== 'DELETE_IN_PROGRESS')
       await client.send(
         new DeleteStackCommand({ StackName: stack.StackId, ClientRequestToken: randomUUID() }),

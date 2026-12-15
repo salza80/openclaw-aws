@@ -15,7 +15,11 @@ import type { CommandContext } from '../cli/utils/context.js';
 import { getStackStatus } from '../cli/utils/aws.js';
 import { assertDeploymentTarget } from '../operations/state.js';
 import { awsClientConfig, type AwsTarget } from './target.js';
-import { removeOwnedRolePolicyStack, removeRecoveryAccessStack } from './auxiliary-stacks.js';
+import {
+  type PolicyCleanupOptions,
+  removeOwnedRolePolicyStack,
+  removeRecoveryAccessStack,
+} from './auxiliary-stacks.js';
 import { partition } from './vault-security.js';
 
 export interface RecoverySource {
@@ -259,15 +263,33 @@ async function inspectHost(
   }
 }
 
+export async function inspectSourceAccess(target: AwsTarget, source: RecoverySource) {
+  const inventory: string[] = [];
+  await removeSourceRecoveryAccess(target, source.stackId, {
+    review: { mode: 'inspect', inventory },
+    expectedRole: source.role,
+  });
+  return inventory.sort();
+}
+
 /** Run before deleting a source role, including retries after partial source teardown. */
 export async function removeSourceRecoveryAccess(
   target: AwsTarget,
   stackId: string,
-  options: { preserveBedrock?: boolean } = {},
+  options: {
+    preserveBedrock?: boolean;
+    review?: PolicyCleanupOptions['review'];
+    expectedRole?: RecoverySource['role'];
+  } = {},
 ): Promise<void> {
   const resources = await sourceResources(target, stackId);
   const iam = new IAMClient(awsClientConfig(target));
   try {
+    if (options.expectedRole) {
+      const roles = resources.filter((entry) => entry.ResourceType === 'AWS::IAM::Role');
+      if (roles.length !== 1 || roles[0].PhysicalResourceId !== options.expectedRole.name)
+        throw new Error('Unexpected hosting role inventory');
+    }
     for (const resource of resources.filter(
       (entry) => entry.ResourceType === 'AWS::IAM::Role' && entry.PhysicalResourceId,
     )) {
@@ -281,6 +303,7 @@ export async function removeSourceRecoveryAccess(
         ).Role;
       } catch (error) {
         if (
+          !options.expectedRole &&
           error instanceof Error &&
           ['NoSuchEntity', 'NoSuchEntityException'].includes(error.name)
         )
@@ -289,6 +312,8 @@ export async function removeSourceRecoveryAccess(
       }
       if (
         !role?.RoleId ||
+        (options.expectedRole &&
+          (role.RoleId !== options.expectedRole.id || role.Arn !== options.expectedRole.arn)) ||
         role.RoleName !== name ||
         !role.Arn?.startsWith(`arn:${partition(target)}:iam::${target.account}:role/`)
       )
@@ -318,6 +343,7 @@ export async function removeSourceRecoveryAccess(
       // while paginating can skip policies, and a denied later page is not consent.
       // A prepared CREATE change set has no inline policy yet. Its deterministic
       // owned stack still needs inspection/removal before the role disappears.
+      const inline = new Set(ownedPolicies);
       if (!options.preserveBedrock) ownedPolicies.add(bedrockAccessStackName(stackId, role.RoleId));
       for (const policy of ownedPolicies) {
         const plan = {
@@ -325,7 +351,17 @@ export async function removeSourceRecoveryAccess(
           identity: sourceAccessIdentity(stackId, role.RoleId),
           roleName: name,
         };
-        if (policy === bedrockAccessStackName(stackId, role.RoleId))
+        if (options.review) {
+          const kind =
+            policy === bedrockAccessStackName(stackId, role.RoleId)
+              ? 'bedrock-access'
+              : 'recovery-access';
+          await removeOwnedRolePolicyStack(
+            target,
+            { ...plan, kind },
+            { review: options.review, requirePresent: inline.has(policy) },
+          );
+        } else if (policy === bedrockAccessStackName(stackId, role.RoleId))
           await removeOwnedRolePolicyStack(target, { ...plan, kind: 'bedrock-access' });
         else await removeRecoveryAccessStack(target, plan);
       }
