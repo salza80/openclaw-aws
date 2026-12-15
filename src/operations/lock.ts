@@ -12,7 +12,9 @@ export interface DeploymentLease {
 const activeLeases = new WeakMap<DeploymentLease, string>();
 /** Shared Gateway mutations serialize per AWS deployment, never per native agent. */
 export async function withDeploymentLock<T>(
-  ctx: CommandContext,
+  ctx: Pick<CommandContext, 'target' | 'name'> & {
+    config: Pick<CommandContext['config'], 'stack'>;
+  },
   operation: (lease: DeploymentLease) => Promise<T>,
   existingLease?: DeploymentLease,
 ): Promise<T> {

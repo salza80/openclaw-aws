@@ -161,20 +161,10 @@ export async function inspectOwnedHost(
   const source = await inspectRecoverySource(ctx, { allowStopped: true });
   if (source.stackId !== stackId) throw new Error('Hosting stack changed during inspection');
   const current = await planArchiveDeletion(ctx.target, ctx.name, source, { allowStopped: true });
-  if (original) {
-    const originalHost = original.source;
-    if (
-      original.deploymentName !== owner.name ||
-      originalHost.stackId !== stackId ||
-      originalHost.instanceId !== source.instanceId ||
-      !isDeepStrictEqual(originalHost.profile, source.profile) ||
-      !isDeepStrictEqual(originalHost.role, source.role) ||
-      original.volumeId !== current.volumeId ||
-      original.templateDigest !== current.templateDigest ||
-      !isDeepStrictEqual(original.parameters, current.parameters)
-    )
-      throw new Error('Deployment resources differ from the approved inventory');
-  } else if (owner.kind === 'fresh')
+  if (!isDeepStrictEqual(current.source, source) || current.deploymentName !== owner.name)
+    throw new Error('Inspected resources differ from the hosting identity');
+  if (original) assertOriginalInventory(original, current);
+  else if (owner.kind === 'fresh')
     throw new Error('Fresh deployment requires verified creation evidence');
   await verifyParameterTags(ctx.target, owner, current.parameters, stackId);
   return current;
@@ -217,4 +207,25 @@ export function assertPreStack(
     parameters.some((p) => !names.slice(0, writes).includes(p.name) || p.version !== 1)
   )
     throw new Error('Unconfirmed parameter writes require inspection');
+}
+
+export function assertOriginalInventory(
+  original: ArchiveDeletionPlan,
+  current: ArchiveDeletionPlan,
+) {
+  const { source, deploymentName } = current;
+  const stackId = source.stackId;
+
+  const originalHost = original.source;
+  if (
+    original.deploymentName !== deploymentName ||
+    originalHost.stackId !== stackId ||
+    originalHost.instanceId !== source.instanceId ||
+    !isDeepStrictEqual(originalHost.profile, source.profile) ||
+    !isDeepStrictEqual(originalHost.role, source.role) ||
+    original.volumeId !== current.volumeId ||
+    original.templateDigest !== current.templateDigest ||
+    !isDeepStrictEqual(original.parameters, current.parameters)
+  )
+    throw new Error('Deployment resources differ from the approved inventory');
 }

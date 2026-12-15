@@ -255,6 +255,15 @@ async function roleIdentity(target: AwsTarget, source: RecoverySource) {
  * point, a fresh native teardown certificate, and independent remote intent.
  */
 export async function deleteArchivedStack(target: AwsTarget, plan: ArchiveDeletionPlan) {
+  return deleteOwnedStack(target, plan);
+}
+
+/** Call under the deployment lock after the approved resource inventory is revalidated. */
+export async function deleteOwnedStack(
+  target: AwsTarget,
+  plan: ArchiveDeletionPlan,
+  auxiliary?: string[],
+) {
   const source = plan.source;
   if (
     !source.stackId.startsWith(
@@ -295,7 +304,12 @@ export async function deleteArchivedStack(target: AwsTarget, plan: ArchiveDeleti
       )
         throw new Error('Archive source instance was replaced');
       await roleIdentity(target, source);
-      await removeSourceRecoveryAccess(target, source.stackId);
+      if (auxiliary)
+        await removeSourceRecoveryAccess(target, source.stackId, {
+          review: { mode: 'apply', inventory: auxiliary },
+          expectedRole: source.role,
+        });
+      else await removeSourceRecoveryAccess(target, source.stackId);
       await client.send(new DeleteStackCommand({ StackName: source.stackId }), {
         abortSignal: AbortSignal.timeout(30000),
       });
