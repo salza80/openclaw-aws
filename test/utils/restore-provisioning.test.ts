@@ -94,35 +94,55 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 describe('inactive restore provisioning', () => {
-  it('creates only the Gateway credential for a fresh keyless runtime; no model API-key parameter is written', async () => {
-    const initial = { schemaVersion: 1, reviewed: true };
-    mocks.initialBedrock.mockResolvedValue(initial);
-    mocks.finishBedrock.mockImplementation(async (_ctx, outputs, plan) => {
-      expect(mocks.held).toBe(false);
-      expect(outputs).toEqual({ DeploymentId: stackId, InstanceId: 'i-target' });
-      expect(plan).toEqual(initial);
-    });
-    const keyless = {
-      ...ctx,
-      config: {
-        ...ctx.config,
-        openclaw: {
-          apiProvider: 'amazon-bedrock' as const,
-          authMode: 'instance-role' as const,
-          bedrock: { region: 'eu-central-1' },
-          model: 'amazon-bedrock/example-profile',
+  it.each([false, true])(
+    'reserves Gateway and only declared API keys for Bedrock (mixed team %s)',
+    async (mixed) => {
+      const initial = { schemaVersion: 1, reviewed: true };
+      mocks.initialBedrock.mockResolvedValue(initial);
+      mocks.finishBedrock.mockImplementation(async (_ctx, outputs, plan) => {
+        expect(mocks.held).toBe(false);
+        expect(outputs).toEqual({ DeploymentId: stackId, InstanceId: 'i-target' });
+        expect(plan).toEqual(initial);
+      });
+      const keyless = {
+        ...ctx,
+        config: {
+          ...ctx.config,
+          openclaw: {
+            apiProvider: 'amazon-bedrock' as const,
+            authMode: 'instance-role' as const,
+            bedrock: { region: 'eu-central-1' },
+            model: 'amazon-bedrock/example-profile',
+          },
         },
-      },
-    };
-    await deployDeployment(keyless, { apiProvider: 'amazon-bedrock' });
-    const writes = mocks.ssm.mock.calls
-      .map(([command]) => command)
-      .filter((command) => command instanceof PutParameterCommand);
-    expect(writes).toHaveLength(1);
-    expect(writes[0].input.Name).toBe('/openclaw/alpha/gateway-token');
-    expect(writes[0].input.Value).toMatch(/^[a-f0-9]{48}$/);
-    expect(mocks.finishBedrock).toHaveBeenCalledOnce();
-  });
+      };
+      const operationId = '22222222-2222-2222-2222-222222222222';
+      await deployDeployment(keyless, {
+        apiProvider: 'amazon-bedrock',
+        ...(mixed
+          ? {
+              team: { teamId: restore.operationId, operationId, providers: ['openrouter-api-key'] },
+              additionalCredentials: { 'openrouter-api-key': 'fixture' },
+            }
+          : {}),
+      });
+      const writes = mocks.ssm.mock.calls
+        .map(([command]) => command)
+        .filter((command) => command instanceof PutParameterCommand);
+      expect(writes).toHaveLength(mixed ? 2 : 1);
+      if (mixed) {
+        expect(writes[1].input.Name).toBe('/openclaw/alpha/providers/openrouter-api-key/api-key');
+        for (const w of writes)
+          expect(w.input.Tags).toContainEqual({
+            Key: 'openclaw-aws:create-id',
+            Value: operationId,
+          });
+      }
+      expect(writes[0].input.Name).toBe('/openclaw/alpha/gateway-token');
+      expect(writes[0].input.Value).toMatch(/^[a-f0-9]{48}$/);
+      expect(mocks.finishBedrock).toHaveBeenCalledOnce();
+    },
+  );
   it('retains the created stack and reports costs if fresh provider completion fails after provisioning', async () => {
     mocks.initialBedrock.mockResolvedValue({ reviewed: true });
     mocks.finishBedrock.mockRejectedValue(new Error('Provider operation uncertain; inspect op-id'));
@@ -282,4 +302,74 @@ describe('inactive restore provisioning', () => {
     expect(deploy?.[2].env.OPENCLAW_CDK_OPERATION).toBe('deploy');
     expect(deploy?.[2].env.OPENCLAW_RESTORE_BOOTSTRAP).toBeUndefined();
   });
+});
+
+const journal = vi.hoisted(() => vi.fn());
+vi.mock('../../src/operations/creation.js', async () => ({
+  beginCreation: async (
+    _ctx: unknown,
+    _names: string[],
+    id = '11111111-1111-1111-1111-111111111111',
+  ) => ({
+    id,
+    tags: { 'openclaw-aws:create-id': id },
+    record: journal,
+    confirm: async () => ({ stackId, instanceId: 'i-target' }),
+  }),
+}));
+
+it('reserves the namespace before any mixed team key and journals no secrets', async () => {
+  const operationId = '22222222-2222-2222-2222-222222222222';
+  await deployDeployment(ctx, {
+    apiProvider: 'anthropic-api-key',
+    apiKey: 'private-one',
+    team: { teamId: restore.operationId, operationId, providers: ['openrouter-api-key'] },
+    additionalCredentials: { 'openrouter-api-key': 'private-two' },
+  });
+  const writes = mocks.ssm.mock.calls.map(([cmd]) => cmd.input);
+  expect(writes.map((w) => w.Name)).toEqual([
+    '/openclaw/alpha/gateway-token',
+    '/openclaw/alpha/providers/anthropic-api-key/api-key',
+    '/openclaw/alpha/providers/openrouter-api-key/api-key',
+  ]);
+  for (const w of writes)
+    expect(w).toMatchObject({
+      Overwrite: false,
+      Tags: [{ Key: 'openclaw-aws:create-id', Value: operationId }],
+    });
+  expect(journal.mock.calls.map(([k]) => k)).toEqual([
+    'write-0',
+    'created-0',
+    'write-1',
+    'created-1',
+    'write-2',
+    'created-2',
+    'deploy',
+  ]);
+  for (const w of writes) expect(JSON.stringify(journal.mock.calls)).not.toContain(w.Value);
+  expect(
+    mocks.execa.mock.calls.find(([, args]) => args[0] === 'deploy')?.[2].env.OPENCLAW_CREATE_ID,
+  ).toBe(operationId);
+});
+it.each([0, 1])(
+  'stops without dispatch after an uncertain or competing write at index %i',
+  async (index) => {
+    if (index) mocks.ssm.mockResolvedValueOnce({ Version: 1 });
+    mocks.ssm.mockRejectedValueOnce(Error(index ? 'timeout' : 'ParameterAlreadyExists'));
+    await expect(
+      deployDeployment(ctx, { apiProvider: 'anthropic-api-key', apiKey: 'private-one' }),
+    ).rejects.toThrow();
+    expect(journal.mock.calls.at(-1)?.[0]).toBe('write-' + index);
+    expect(mocks.ssm).toHaveBeenCalledTimes(index + 1);
+    expect(mocks.execa).toHaveBeenCalledTimes(1);
+  },
+);
+it('does not deploy over a stack appearing during reservation', async () => {
+  mocks.status
+    .mockRejectedValueOnce(new StackNotFoundError(ctx.config.stack.name, ctx.target.region))
+    .mockResolvedValueOnce({ stackId });
+  await expect(
+    deployDeployment(ctx, { apiProvider: 'anthropic-api-key', apiKey: 'private-one' }),
+  ).rejects.toThrow(/already exists/);
+  expect(mocks.execa).toHaveBeenCalledTimes(1);
 });

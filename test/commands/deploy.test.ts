@@ -63,7 +63,7 @@ vi.mock('../../src/cli/utils/api-keys.js', () => ({
   getGatewayTokenParamName: vi.fn(() => 'param-token'),
 }));
 
-const ssmSendMock = vi.hoisted(() => vi.fn());
+const ssmSendMock = vi.hoisted(() => vi.fn(async () => ({ Version: 1 })));
 vi.mock('../../src/cli/utils/aws-clients.js', () => ({
   createSsmClient: vi.fn(() => ({
     send: ssmSendMock,
@@ -350,6 +350,7 @@ describe('deploy command', () => {
       getStackStatusMock
         .mockRejectedValueOnce(new StackNotFoundError('OpenclawStack-alpha', 'us-east-1'))
         .mockRejectedValueOnce(new StackNotFoundError('OpenclawStack-alpha', 'us-east-1'))
+        .mockRejectedValueOnce(new StackNotFoundError('OpenclawStack-alpha', 'us-east-1'))
         .mockResolvedValue({ stackStatus: 'CREATE_FAILED' });
       resolveApiKeyMock.mockReturnValue('secret');
       promptsMock.mockResolvedValue({ confirmText: 'DEPLOY ALL' });
@@ -369,7 +370,7 @@ describe('deploy command', () => {
       await deployCommand.handler?.({ all, autoApprove: true, _: [], $0: 'openclaw-aws' });
 
       expect(execaMock.mock.calls.filter(([, args]) => args[0] === 'deploy')).toHaveLength(1);
-      expect(getStackStatusMock).toHaveBeenCalledTimes(3);
+      expect(getStackStatusMock).toHaveBeenCalledTimes(4);
       expect(ssmSendMock).toHaveBeenCalledTimes(2);
       expect(handleErrorMock).toHaveBeenCalledWith(
         expect.objectContaining({ cause: originalError }),
@@ -458,3 +459,12 @@ describe('deploy command', () => {
     },
   );
 });
+
+vi.mock('../../src/operations/creation.js', () => ({
+  beginCreation: async () => ({
+    id: '11111111-1111-1111-1111-111111111111',
+    tags: { 'openclaw-aws:create-id': '11111111-1111-1111-1111-111111111111' },
+    record: async () => {},
+    confirm: async () => undefined,
+  }),
+}));

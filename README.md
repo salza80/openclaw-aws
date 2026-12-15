@@ -103,3 +103,11 @@ npm test
 ```
 
 [Repository guidance](AGENTS.md) · [OpenClaw documentation](https://docs.openclaw.ai/) · [MIT license](LICENSE)
+
+### Fresh deployment ownership
+
+Keep the private `.openclaw-aws/creations/<uuid>` directory, including after interrupted setup. It records intended parameter names, write progress and verified AWS identities without key values. Fresh provisioning reserves the Gateway parameter first. A failed operation can leave resources behind. Inspect the original operation before retrying.
+
+In addition to provisioning permissions, the operator needs SSM parameter metadata and tag access (`DescribeParameters`, `ListTagsForResource`, `AddTagsToResource`), CloudFormation stack, template and resource reads, EC2 instance and volume reads, and IAM role and instance profile reads. Permit stack creation with tags and tagging of its resources. Restrict changes to ownership tags and parameter replacement to trusted administrators.
+
+Use the generated stack name `OpenclawStack-<deployment>`. The CLI checks stack absence immediately before CDK deployment. Keep other writers out of the selected stack and parameter namespace during provisioning. Independent AWS writes can race a preflight check.

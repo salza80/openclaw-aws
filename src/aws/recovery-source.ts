@@ -76,6 +76,24 @@ export async function inspectRecoverySource(
 ): Promise<RecoverySource> {
   const status = await getStackStatus(ctx.config.stack.name, ctx.target);
   assertDeploymentTarget(ctx, status);
+  return inspectHost(ctx, status, options);
+}
+
+/** Only after a new stack was matched to this operation's create tags.
+ * A previous, deleted installation may still have local observation history. */
+export async function inspectCreatedSource(ctx: CommandContext, stackId: string) {
+  assertDeploymentTarget(ctx);
+  const status = await getStackStatus(ctx.config.stack.name, ctx.target);
+  if (!stackId || status.stackId !== stackId || status.stackStatus !== 'CREATE_COMPLETE')
+    throw new Error('Fresh stack identity changed');
+  return inspectHost(ctx, status, {});
+}
+
+async function inspectHost(
+  ctx: CommandContext,
+  status: Awaited<ReturnType<typeof getStackStatus>>,
+  options: { allowStopped?: boolean },
+): Promise<RecoverySource> {
   if (
     status.stackName !== ctx.config.stack.name ||
     !status.stackId?.startsWith(
