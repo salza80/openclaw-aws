@@ -40,7 +40,7 @@ async function remaining(target: AwsTarget, plan: CredentialPlan) {
     if (host.deploymentName !== owner.name || !host.source.stackId)
       throw new Error('Invalid teardown identity');
     await auditArchivedCompute(target, host);
-  } else if (owner.kind !== 'fresh') throw new Error('Expected fresh creation evidence');
+  }
   if (await lookupHostingStack(target, owner.name)) throw new Error('Deployment name is in use');
   const current = await archiveParameters(target, owner.name);
   await verifyParameterTags(target, owner, current, host?.source.stackId);

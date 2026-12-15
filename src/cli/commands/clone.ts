@@ -401,6 +401,8 @@ export const cloneCommand: CommandModule<{}, CloneArgs> = {
   builder: (yargs) =>
     yargs
       .positional('action', {
+        describe:
+          'Cleanup checks the original operation, host and credential ownership. Keep the local journal for retries.',
         type: 'string',
         choices: ['stage', 'preview', 'resume', 'activate', 'inspect', 'cleanup'] as const,
         default: 'stage',

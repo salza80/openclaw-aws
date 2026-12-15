@@ -1,126 +1,223 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DeleteStackCommand } from '@aws-sdk/client-cloudformation';
-import { makeCommandContext } from '../helpers/fixtures/command-context.js';
+import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { CloudFormationClient } from '@aws-sdk/client-cloudformation';
+import { SSMClient } from '@aws-sdk/client-ssm';
+import { createWorkspace } from '../helpers/workspace.js';
+import { backupSource, backupId } from '../helpers/fixtures/backup.js';
+import { makeCommandContext, testTarget } from '../helpers/fixtures/command-context.js';
+import { cleanupRestore, cleanupInactiveRecovery } from '../../src/operations/restore-cleanup.js';
+import { ownershipJournal } from '../../src/operations/ownership-record.js';
+import type { CloneRecord } from '../../src/operations/clone-record.js';
+
 const mocks = vi.hoisted(() => ({
-  cf: vi.fn(),
-  ssm: vi.fn(),
-  parameters: vi.fn(),
-  access: vi.fn(),
-  waiter: vi.fn(),
+  load: vi.fn(),
+  stack: vi.fn(),
+  audit: vi.fn(),
   forget: vi.fn(),
-  record: {} as Record<string, unknown>,
 }));
-vi.mock('../../src/cli/utils/aws-clients.js', () => ({
-  createCloudFormationClient: () => ({ send: mocks.cf, destroy() {} }),
-  createSsmClient: () => ({ send: mocks.ssm, destroy() {} }),
-}));
-vi.mock('@aws-sdk/client-cloudformation', async (original) => ({
-  ...(await original<typeof import('@aws-sdk/client-cloudformation')>()),
-  waitUntilStackDeleteComplete: mocks.waiter,
-}));
-vi.mock('../../src/aws/restore-cleanup.js', () => ({ deleteRestoreParameters: mocks.parameters }));
-vi.mock('../../src/aws/recovery-source.js', () => ({ removeSourceRecoveryAccess: mocks.access }));
-vi.mock('../../src/operations/state.js', () => ({
-  assertDeploymentTarget: vi.fn(),
-  loadDeploymentState: () => undefined,
-  forgetRestoredDeployment: mocks.forget,
-}));
-vi.mock('../../src/operations/restore-record.js', () => ({
-  loadRestoreRecord: () => mocks.record,
-}));
-vi.mock('../../src/operations/lock.js', () => ({
-  withDeploymentLock: async (_ctx: unknown, fn: () => Promise<void>) => fn(),
-}));
+let workspace: ReturnType<typeof createWorkspace>;
+const target = { ...testTarget, region: 'eu-central-1' };
+const config = { ...makeCommandContext().config, aws: { region: target.region } };
+const { stackId, instanceId } = backupSource;
+const identity = {
+  name: 'alpha',
+  id: backupId,
+  partition: 'aws',
+  account: target.account,
+  region: target.region,
+};
+const names = [
+  '/openclaw/alpha/gateway-token',
+  '/openclaw/alpha/providers/openrouter-api-key/api-key',
+  '/openclaw/alpha/providers/anthropic-api-key/api-key',
+];
+const record = {
+  operationId: backupId,
+  name: 'alpha',
+  account: target.account,
+  partition: 'aws',
+  config,
+  target: { stackId, instanceId },
+  result: { providerParameters: names.slice(1) },
+};
+const row = (name: string) => ({
+  name,
+  arn: 'arn:aws:ssm:eu-central-1:123456789012:parameter' + name,
+  version: 1,
+  modifiedAt: new Date(1000).toISOString(),
+});
+let current = names.map(row);
+let live = true;
+const deleted: string[] = [];
+let foreign = false;
 vi.mock('../../src/cli/utils/config.js', () => ({
-  getConfigPathByName: () => '/unused/config.json',
-  getOutputsPathByName: () => '/unused/outputs.json',
+  getConfigRoot: () => workspace.cwd,
+  getConfigPathByName: () => workspace.cwd + '/config.json',
+  getOutputsPathByName: () => workspace.cwd + '/output.json',
   configExistsByName: () => false,
 }));
 vi.mock('../../src/cli/utils/config-store.js', () => ({ getCurrentName: () => null }));
 vi.mock('../../src/aws/target.js', async (original) => ({
-  ...(await original<typeof import('../../src/aws/target.js')>()),
-  resolveAwsTarget: async () => ({
-    ...makeCommandContext().target,
-    arn: 'arn:aws:iam::123456789012:user/test',
+  ...(await original<object>()),
+  resolveAwsTarget: async () => target,
+}));
+vi.mock('../../src/operations/state.js', () => ({
+  loadDeploymentState: () => undefined,
+  assertDeploymentTarget: vi.fn(),
+  forgetRestoredDeployment: mocks.forget,
+}));
+vi.mock('../../src/operations/restore-record.js', () => ({ loadRestoreRecord: mocks.load }));
+vi.mock('../../src/aws/recovery-source.js', async (original) => ({
+  ...(await original<object>()),
+  inspectRecoverySource: async () => structuredClone(backupSource),
+  inspectSourceAccess: async () => [],
+}));
+vi.mock('../../src/aws/archive-deletion.js', async (original) => ({
+  ...(await original<object>()),
+  deleteOwnedStack: mocks.stack,
+  auditArchivedCompute: mocks.audit,
+  planArchiveDeletion: async () => ({
+    deploymentName: 'alpha',
+    source: structuredClone(backupSource),
+    parameters: structuredClone(current),
+    volumeId: 'vol-001',
+    templateDigest: 'a'.repeat(64),
   }),
 }));
-import { cleanupRestore } from '../../src/operations/restore-cleanup.js';
-const id = '11111111-1111-1111-1111-111111111111';
-const stackId = 'arn:aws:cloudformation:us-east-1:123456789012:stack/OpenclawStack-alpha/target';
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.record = {
-    operationId: id,
-    name: 'alpha',
-    config: makeCommandContext().config,
-    target: { stackId, instanceId: 'i-0123456789abcdef0' },
-  };
-  mocks.waiter.mockResolvedValue({ state: 'SUCCESS' });
-});
-describe('explicit restore cleanup', () => {
-  it('deletes an operation-tagged immutable target before cleaning credentials', async () => {
-    mocks.cf
-      .mockResolvedValueOnce({
-        Stacks: [
-          {
-            StackId: stackId,
-            StackStatus: 'ROLLBACK_COMPLETE',
-            Tags: [{ Key: 'openclaw-aws:restore-id', Value: id }],
-          },
-        ],
-      })
-      .mockResolvedValue({});
-    await cleanupRestore(id);
-    expect(mocks.cf.mock.calls[1][0]).toBeInstanceOf(DeleteStackCommand);
-    expect(mocks.cf.mock.calls[1][0].input.StackName).toBe(stackId);
-    expect(mocks.parameters).toHaveBeenCalledWith(expect.anything(), {
-      deploymentName: 'alpha',
-      deploymentId: stackId,
-      operationId: id,
-    });
-    expect(mocks.waiter.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.parameters.mock.invocationCallOrder[0],
-    );
+  workspace = createWorkspace();
+  deleted.length = 0;
+  live = true;
+  foreign = false;
+  current = names.map(row);
+  mocks.load.mockReturnValue(record);
+  mocks.stack.mockImplementation(async () => {
+    live = false;
   });
-  it('refuses a replacement with the same name before any deletion', async () => {
-    mocks.cf.mockResolvedValue({
-      Stacks: [
-        {
-          StackId: stackId + '-replacement',
-          Tags: [{ Key: 'openclaw-aws:restore-id', Value: id }],
-        },
-      ],
-    });
-    await expect(cleanupRestore(id)).rejects.toThrow('not owned');
-    expect(mocks.parameters).not.toHaveBeenCalled();
-    expect(mocks.access).not.toHaveBeenCalled();
-  });
-  it('retains credentials on failed deletion', async () => {
-    mocks.cf.mockResolvedValue({
-      Stacks: [
-        {
-          StackId: stackId,
-          StackStatus: 'ROLLBACK_COMPLETE',
-          Tags: [{ Key: 'openclaw-aws:restore-id', Value: id }],
-        },
-      ],
-    });
-    mocks.waiter.mockRejectedValue(new Error('DELETE_FAILED'));
-    await expect(cleanupRestore(id)).rejects.toThrow('DELETE_FAILED');
-    expect(mocks.parameters).not.toHaveBeenCalled();
-  });
-  it('can remove the owned seed after failure before a stack was ever created', async () => {
-    mocks.record.target = undefined;
-    mocks.cf.mockRejectedValue(
-      Object.assign(new Error('Stack with id OpenclawStack-alpha does not exist'), {
+  vi.spyOn(CloudFormationClient.prototype, 'send').mockImplementation(async () => {
+    if (!live)
+      throw Object.assign(Error('Stack with id OpenclawStack-alpha does not exist'), {
         name: 'ValidationError',
-      }),
-    );
-    await cleanupRestore(id);
-    expect(mocks.parameters).toHaveBeenCalledWith(expect.anything(), {
-      deploymentName: 'alpha',
-      deploymentId: undefined,
-      operationId: id,
-    });
+      });
+    return {
+      Stacks: [
+        {
+          StackName: config.stack.name,
+          StackId: stackId,
+          StackStatus: 'CREATE_COMPLETE',
+          Tags: [{ Key: 'openclaw-aws:restore-id', Value: backupId }],
+        },
+      ],
+    } as never;
   });
+  vi.spyOn(SSMClient.prototype, 'send').mockImplementation(async (cmd) => {
+    const input = cmd.input as { ResourceId: string; Name: string };
+    if (cmd.constructor.name === 'DescribeParametersCommand')
+      return {
+        Parameters: current.map((p) => ({
+          Name: p.name,
+          Version: p.version,
+          ARN: p.arn,
+          Type: 'SecureString',
+          LastModifiedDate: new Date(p.modifiedAt),
+        })),
+      } as never;
+    if (cmd.constructor.name === 'ListTagsForResourceCommand')
+      return {
+        TagList: [
+          {
+            Key: 'openclaw-aws:restore-id',
+            Value: foreign && input.ResourceId === names[2] ? 'foreign' : backupId,
+          },
+          ...(input.ResourceId !== names[0]
+            ? [{ Key: 'openclaw-aws:deployment-id', Value: stackId }]
+            : []),
+        ],
+      } as never;
+    if (cmd.constructor.name !== 'DeleteParameterCommand') throw Error('unexpected value read');
+    deleted.push(input.Name);
+    current = current.filter((p) => p.name !== input.Name);
+    return {} as never;
+  });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  workspace.cleanup();
+});
+it.each(['restore', 'clone'])(
+  'removes %s only after verifying the complete owned inventory',
+  async (kind) => {
+    if (kind === 'clone')
+      await cleanupInactiveRecovery({ ...record, kind: 'clone' } as unknown as CloneRecord);
+    else await cleanupRestore(backupId);
+    expect(mocks.stack).toHaveBeenCalledWith(
+      target,
+      expect.objectContaining({ source: backupSource }),
+      [],
+    );
+    expect(mocks.audit).toHaveBeenCalled();
+    expect(deleted).toEqual([names[1], names[2], names[0]]);
+    expect(mocks.forget).toHaveBeenCalledOnce();
+  },
+);
+it('refuses a foreign key before deleting a recovery stack', async () => {
+  foreign = true;
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/ownership/);
+  expect(mocks.stack).not.toHaveBeenCalled();
+  expect(deleted).toEqual([]);
+});
+it('refuses same-name replacements', async () => {
+  mocks.load.mockReturnValue({ ...record, target: { stackId: stackId + '-other', instanceId } });
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/not owned/);
+  expect(mocks.stack).not.toHaveBeenCalled();
+});
+it('resumes a deleted stack only with original pinned evidence and disk confirmation', async () => {
+  live = false;
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/teardown evidence/);
+  live = true;
+  mocks.audit.mockRejectedValueOnce(Error('disk remains'));
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/disk remains/);
+  expect(deleted).toEqual([]);
+  await cleanupRestore(backupId);
+  expect(mocks.stack).toHaveBeenCalledOnce();
+  expect(deleted).toHaveLength(3);
+});
+it('retains credentials if deletion fails', async () => {
+  mocks.stack.mockRejectedValue(Error('DELETE_FAILED'));
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/DELETE_FAILED/);
+  expect(deleted).toEqual([]);
+});
+it.each([false, true])(
+  'requires evidence of no dispatch before removing a failed seed (dispatched %s)',
+  async (dispatched) => {
+    live = false;
+    current = [row(names[0])];
+    mocks.load.mockReturnValue({ ...record, target: undefined, result: undefined });
+    const seed = ownershipJournal('recovery-seeds', backupId);
+    await seed.create('intent', identity);
+    if (dispatched) {
+      await seed.create('deploy', { stackName: config.stack.name });
+      await expect(cleanupRestore(backupId)).rejects.toThrow(/dispatched/);
+      expect(deleted).toEqual([]);
+    } else {
+      await cleanupRestore(backupId);
+      expect(deleted).toEqual([names[0]]);
+    }
+    expect(mocks.stack).not.toHaveBeenCalled();
+  },
+);
+it('refuses overwritten recovery credentials even with matching tags', async () => {
+  current[1].version = 2;
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/version changed/);
+  expect(mocks.stack).not.toHaveBeenCalled();
+  expect(deleted).toEqual([]);
+});
+it('refuses conflicting provisioning evidence before teardown', async () => {
+  const seed = ownershipJournal('recovery-seeds', backupId);
+  await seed.create('intent', identity);
+  await seed.create('deploy', { stackName: config.stack.name });
+  await seed.create('host', { stackId, instanceId: 'i-other' });
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/conflicts/);
+  expect(mocks.stack).not.toHaveBeenCalled();
+  expect(deleted).toEqual([]);
 });

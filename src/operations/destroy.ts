@@ -1,16 +1,11 @@
-import { inspectSourceAccess } from '../aws/recovery-source.js';
-import { loadCloneRecord } from './clone-record.js';
-import { loadRestoreRecord } from './restore-record.js';
+import { requireSame, intent, canonical, inspectInstallation, pin } from './hosting-ownership.js';
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  lookupHostingStack,
-  inspectOwnedHost,
   inspectPreStack,
   assertOwner,
   assertOriginalInventory,
   type CredentialPlan,
-  type DeploymentOwner,
 } from '../aws/deployment-ownership.js';
 import { deleteOwnedStack } from '../aws/archive-deletion.js';
 import {
@@ -18,15 +13,14 @@ import {
   inspectCleanup,
   orderedParameters,
 } from '../aws/credential-cleanup.js';
-import { partition } from '../aws/vault-security.js';
-import { resolveAwsTarget, type AwsTarget } from '../aws/target.js';
+import { resolveAwsTarget } from '../aws/target.js';
 import { buildCommandContext, type CommandContext } from '../cli/utils/context.js';
 import { getConfigPathByName, loadConfigByName } from '../cli/utils/config.js';
 import { getCurrentName, clearCurrentName, listConfigNames } from '../cli/utils/config-store.js';
 import { validateProjectName } from '../cli/utils/validation.js';
 import { teamId } from '../openclaw/team-contract.js';
-import { assertDeploymentTarget, loadDeploymentState } from './state.js';
-import { assertRecoveryPins, creationRecord, ownershipJournal } from './ownership-record.js';
+import { loadDeploymentState } from './state.js';
+import { creationRecord, ownershipJournal } from './ownership-record.js';
 import { withDeploymentLock } from './lock.js';
 
 export interface DestroyRequest {
@@ -35,61 +29,6 @@ export interface DestroyRequest {
   orphan?: string;
   deleteConfig?: boolean;
 }
-function requireSame(a: unknown, b: unknown) {
-  if (!isDeepStrictEqual(a, b))
-    throw new Error('Ownership or reviewed resources changed. Prepare a new review.');
-}
-function intent(plan: CredentialPlan, target: AwsTarget) {
-  return { plan, ...(target.profile ? { profile: target.profile } : {}) };
-}
-
-function canonical<T extends { source: { resources: { type: string; id: string }[] } }>(
-  deletion: T,
-) {
-  deletion.source.resources.sort(
-    (a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id),
-  );
-  return deletion;
-}
-async function livePlan(ctx: CommandContext) {
-  const { target, name } = ctx;
-  const stack = await lookupHostingStack(target, name);
-  if (!stack?.StackId)
-    throw new Error(
-      `No stack for ${name}. Nothing deleted. Inspect the original operation before using destroy --orphan <operation-id>.`,
-    );
-  assertDeploymentTarget(ctx, {
-    stackName: ctx.config.stack.name,
-    stackId: stack.StackId,
-    stackStatus: stack.StackStatus!,
-  });
-  const saved = loadDeploymentState(ctx);
-  const recovery = saved?.restoredFrom ?? saved?.clonedFrom;
-  const id = teamId(
-    recovery?.operationId ?? stack.Tags?.find((t) => t.Key === 'openclaw-aws:create-id')?.Value,
-  );
-  const fresh = recovery ? undefined : await creationRecord(id);
-  const owner: DeploymentOwner = fresh?.owner ?? {
-    kind: 'recovery',
-    id,
-    name,
-    account: target.account,
-    region: target.region,
-    partition: partition(target),
-  };
-  const deletion = await inspectOwnedHost(ctx, owner, stack.StackId, fresh?.verified);
-  if (recovery) {
-    const record = saved?.clonedFrom ? loadCloneRecord(id) : loadRestoreRecord(id);
-    assertRecoveryPins(record, owner, deletion);
-  }
-  canonical(deletion);
-  const auxiliary = await inspectSourceAccess(target, deletion.source);
-  const plan: CredentialPlan = { kind: 'host', owner, deletion };
-  const prior = await ownershipJournal('teardowns', id).read('intent');
-  if (prior) requireSame(prior, intent(plan, target));
-  return { plan, auxiliary };
-}
-
 function view(plan: CredentialPlan) {
   const { owner } = plan;
   const host = plan.kind === 'host' ? plan.deletion : undefined;
@@ -106,15 +45,6 @@ function view(plan: CredentialPlan) {
     resources: host?.source.resources.map(({ type, id }) => ({ type, id })),
     parameters: orderedParameters(plan).map((p) => p.name),
   };
-}
-
-async function pin(plan: CredentialPlan, target: AwsTarget) {
-  const journal = ownershipJournal('teardowns', plan.owner.id);
-  const prior = await journal.read('intent');
-  const expected = intent(plan, target);
-  if (prior) requireSame(prior, expected);
-  else await journal.create('intent', expected);
-  return journal;
 }
 
 function removeConfig(ctx: CommandContext, stackId: string) {
@@ -138,13 +68,13 @@ async function prepareHost(name: string | undefined, deleteConfig: boolean) {
     throw new Error('Invalid deployment name');
   const ctx = await buildCommandContext({ name });
   if (validateProjectName(ctx.name) !== true) throw new Error('Invalid deployment name');
-  const { plan, auxiliary } = await withDeploymentLock(ctx, () => livePlan(ctx));
+  const { plan, auxiliary } = await withDeploymentLock(ctx, () => inspectInstallation(ctx));
   if (plan.kind !== 'host') throw new Error('Expected hosting deployment');
   return {
     review: { ...view(plan), auxiliary: [...auxiliary], deleteConfig, orphan: false },
     apply: () =>
       withDeploymentLock(ctx, async () => {
-        requireSame(await livePlan(ctx), { plan, auxiliary });
+        requireSame(await inspectInstallation(ctx), { plan, auxiliary });
         const journal = await pin(plan, ctx.target);
         await deleteOwnedStack(ctx.target, plan.deletion, auxiliary);
         await cleanupCredentials(ctx.target, plan, journal);
@@ -156,6 +86,7 @@ async function prepareHost(name: string | undefined, deleteConfig: boolean) {
 async function prepareOrphan(id: string) {
   const journal = ownershipJournal('teardowns', teamId(id));
   const prior = await journal.read('intent');
+  if (prior?.archiveId) throw new Error('Archive owns cleanup. Use archive resume.');
   const saved = prior?.plan as CredentialPlan | undefined;
   const fresh = saved?.owner.kind === 'recovery' ? undefined : await creationRecord(id);
   const owner = fresh?.owner ?? saved!.owner;
@@ -172,6 +103,10 @@ async function prepareOrphan(id: string) {
   };
   async function inspect() {
     const current = await journal.read('intent');
+    if (!current?.plan && (await journal.read('archive')))
+      throw new Error(
+        'Archive owns cleanup. Use archive resume with the original vault and operation ID.',
+      );
     const plan = current?.plan as CredentialPlan | undefined;
     let approved: CredentialPlan;
     if (fresh) {

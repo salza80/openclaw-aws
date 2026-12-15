@@ -29,7 +29,14 @@ vi.mock('../../src/aws/recovery-source.js', () => ({
 beforeEach(() => {
   workspace = createWorkspace();
   vi.spyOn(CloudFormationClient.prototype, 'send').mockResolvedValue({
-    Stacks: [{ StackId: stackId, StackStatus: 'CREATE_COMPLETE', Tags: tags }],
+    Stacks: [
+      {
+        StackName: ctx.config.stack.name,
+        StackId: stackId,
+        StackStatus: 'CREATE_COMPLETE',
+        Tags: tags,
+      },
+    ],
   });
 });
 afterEach(() => {
@@ -60,7 +67,7 @@ it('persists private intent once, then binds the verified stack and disk', async
 it('refuses a replacement parameter even at version one', async () => {
   const op = await beginCreation(ctx, names, id);
   vi.spyOn(SSMClient.prototype, 'send').mockResolvedValue({ TagList: tags.slice(0, 2) });
-  await expect(op.confirm()).rejects.toThrow(/parameter ownership/);
+  await expect(op.confirm()).rejects.toThrow(/ownership tags/);
   expect(existsSync(file('verified'))).toBe(false);
 });
 it('rejects mismatched deployment names before reservation', async () => {

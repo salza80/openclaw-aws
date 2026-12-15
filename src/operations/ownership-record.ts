@@ -11,7 +11,7 @@ import type { ArchiveDeletionPlan } from '../aws/archive-deletion.js';
 import type { DeploymentOwner, PreStackEvidence } from '../aws/deployment-ownership.js';
 import { validAwsRegion } from '../aws/regions.js';
 
-export function ownershipJournal(group: 'creations' | 'teardowns', id: string) {
+export function ownershipJournal(group: 'creations' | 'teardowns' | 'recovery-seeds', id: string) {
   const root = getConfigRoot();
   const dir = path.join(root, group, teamId(id));
   function file(key: string) {
@@ -31,7 +31,7 @@ export function ownershipJournal(group: 'creations' | 'teardowns', id: string) {
     async create(key: string, value: object) {
       await assertDirectoryChain(dir, root, true);
       await createPrivateControlRecord(file(key), value);
-      if (key === 'intent') {
+      if (key === 'intent' || key === 'archive') {
         for (const parent of [path.dirname(dir), root]) {
           const handle = await open(parent, 'r');
           try {
@@ -107,6 +107,25 @@ export async function creationRecord(id: string) {
     );
   const evidence: PreStackEvidence = { names, writes, confirmed, dispatched: !!deploy };
   return { owner, profile, verified, evidence };
+}
+
+export async function recoveryHost(
+  owner: DeploymentOwner,
+  target?: { stackId: string; instanceId: string },
+) {
+  const seed = ownershipJournal('recovery-seeds', owner.id);
+  const intent = await seed.read('intent');
+  const host = await seed.read('host');
+  const deploy = await seed.read('deploy');
+  const { kind, ...identity } = owner;
+  if (
+    kind !== 'recovery' ||
+    ((intent || host || deploy) && !isDeepStrictEqual(intent, identity)) ||
+    (deploy && !isDeepStrictEqual(deploy, { stackName: 'OpenclawStack-' + owner.name })) ||
+    (host && (!deploy || (target && !isDeepStrictEqual(host, target))))
+  )
+    throw new Error('Recovery provisioning evidence conflicts with target identity');
+  return target ?? host;
 }
 
 export function assertRecoveryPins(

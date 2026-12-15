@@ -118,6 +118,8 @@ export async function verifyParameterTags(
   const client = new SSMClient(awsClientConfig(target));
   try {
     for (const p of parameters) {
+      if (owner.kind === 'recovery' && p.version !== 1)
+        throw new Error('Recovery credential version changed');
       const provider = p.name !== getGatewayTokenParamName(owner.name);
       if (owner.kind === 'recovery' && provider && !stackId)
         throw new Error('Recovery parameter has no stack identity');
@@ -193,7 +195,7 @@ export function assertPreStack(
   const { names, writes, confirmed, dispatched } = evidence;
   if (
     dispatched !== false ||
-    owner.kind !== 'fresh' ||
+    (owner.kind === 'recovery' && names.length !== 1) ||
     !Number.isSafeInteger(writes) ||
     writes < 1 ||
     writes > names.length ||
