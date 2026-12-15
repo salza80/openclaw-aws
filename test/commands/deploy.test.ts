@@ -468,3 +468,14 @@ vi.mock('../../src/operations/creation.js', () => ({
     confirm: async () => undefined,
   }),
 }));
+
+vi.mock('../../src/aws/deployment-ownership.js', () => ({
+  lookupHostingStack: async () => {
+    try {
+      return await getStackStatusMock();
+    } catch (error) {
+      if (error instanceof StackNotFoundError) return undefined;
+      throw error;
+    }
+  },
+}));

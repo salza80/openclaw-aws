@@ -206,7 +206,7 @@ async function inspectHost(
     const sharingIds = sharing.Reservations?.flatMap(
       (reservation) => reservation.Instances ?? [],
     ).map((instance) => instance.InstanceId);
-    if (sharingIds?.length !== 1 || sharingIds[0] !== instanceId)
+    if (sharing.NextToken !== undefined || sharingIds?.length !== 1 || sharingIds[0] !== instanceId)
       throw new Error(
         'Hosting instance profile is shared or its isolation could not be established',
       );

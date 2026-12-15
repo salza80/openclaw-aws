@@ -37,6 +37,7 @@ const record = {
   partition: 'aws',
   config,
   target: { stackId, instanceId },
+  delivery: { job: { target: { roleId: backupSource.role.id } } },
   result: { providerParameters: names.slice(1) },
 };
 const row = (name: string) => ({
@@ -148,7 +149,11 @@ it.each(['restore', 'clone'])(
   'removes %s only after verifying the complete owned inventory',
   async (kind) => {
     if (kind === 'clone')
-      await cleanupInactiveRecovery({ ...record, kind: 'clone' } as unknown as CloneRecord);
+      await cleanupInactiveRecovery({
+        ...record,
+        kind: 'clone',
+        credentials: { providers: ['openrouter-api-key', 'anthropic-api-key'] },
+      } as unknown as CloneRecord);
     else await cleanupRestore(backupId);
     expect(mocks.stack).toHaveBeenCalledWith(
       target,
@@ -218,6 +223,38 @@ it('refuses conflicting provisioning evidence before teardown', async () => {
   await seed.create('deploy', { stackName: config.stack.name });
   await seed.create('host', { stackId, instanceId: 'i-other' });
   await expect(cleanupRestore(backupId)).rejects.toThrow(/conflicts/);
+  expect(mocks.stack).not.toHaveBeenCalled();
+  expect(deleted).toEqual([]);
+});
+
+it.each([[], ['openrouter-api-key']])(
+  'rejects unselected keys for an interrupted clone %j',
+  async (...providers) => {
+    await expect(
+      cleanupInactiveRecovery({
+        ...record,
+        kind: 'clone',
+        credentials: { providers },
+        result: undefined,
+      } as unknown as CloneRecord),
+    ).rejects.toThrow(/original selection/);
+    expect(mocks.stack).not.toHaveBeenCalled();
+    expect(deleted).toEqual([]);
+  },
+);
+it('accepts a partially imported subset of selected clone keys', async () => {
+  current = current.slice(0, 2);
+  await cleanupInactiveRecovery({
+    ...record,
+    kind: 'clone',
+    credentials: { providers: ['openrouter-api-key', 'anthropic-api-key'] },
+    result: undefined,
+  } as unknown as CloneRecord);
+  expect(deleted).toEqual([names[1], names[0]]);
+});
+it('rejects imported keys before recovery delivery', async () => {
+  mocks.load.mockReturnValue({ ...record, result: undefined, delivery: undefined });
+  await expect(cleanupRestore(backupId)).rejects.toThrow(/precedes delivery/);
   expect(mocks.stack).not.toHaveBeenCalled();
   expect(deleted).toEqual([]);
 });

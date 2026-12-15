@@ -1,3 +1,4 @@
+import { lookupHostingStack } from '../aws/deployment-ownership.js';
 import { ownershipJournal } from './ownership-record.js';
 import { beginCreation } from './creation.js';
 import { execa } from 'execa';
@@ -17,7 +18,7 @@ import { GetParametersByPathCommand, PutParameterCommand } from '@aws-sdk/client
 import { createSsmClient } from '../cli/utils/aws-clients.js';
 import { getApiKeyParamName, getGatewayTokenParamName } from '../cli/utils/api-keys.js';
 import { getStackStatus, getInstanceIdFromStack, waitForSSM } from '../cli/utils/aws.js';
-import { AWSError, StackNotFoundError, withRetry, isRetryableError } from '../cli/utils/errors.js';
+import { AWSError, withRetry, isRetryableError } from '../cli/utils/errors.js';
 import { getCDKBinary, getCDKAppCommand, withCDKWorkspace } from '../cli/utils/cdk.js';
 import { resolveOutputsPath } from '../cli/utils/config-store.js';
 import { validateConfig, validateProvisioningConfig } from '../cli/utils/config-validation.js';
@@ -151,43 +152,6 @@ export function rejectFailedStack(
       '',
     );
   }
-}
-
-async function deployFreshStack(
-  config: OpenClawConfig,
-  operation: () => Promise<unknown>,
-  target: AwsLocation,
-): Promise<void> {
-  let attempted = false;
-  let previousFailure: unknown;
-  await withRetry(
-    async () => {
-      if (attempted) {
-        let missing = false;
-        try {
-          await getStackStatus(config.stack.name, target);
-        } catch (error) {
-          if (!(error instanceof StackNotFoundError)) throw error;
-          missing = true;
-        }
-        // A failed creation is preserved for diagnosis; retry only before a stack exists.
-        if (!missing) throw previousFailure;
-      }
-      attempted = true;
-      try {
-        await operation();
-      } catch (error) {
-        previousFailure = error;
-        throw error;
-      }
-    },
-    {
-      maxAttempts: 2,
-      delayMs: 5000,
-      shouldRetry: isRetryableError,
-      operationName: 'CDK deploy',
-    },
-  );
 }
 
 type FreshProvision = FreshProviderCredentials & {
@@ -324,13 +288,14 @@ async function provisionDeployment(
     throw new Error('Provisioning credentials differ from the captured initial provider');
   assertDeploymentTarget({ ...ctx, config });
   // Recheck immediately before writing secrets: planning may have taken minutes.
-  const requireAbsent = async () => {
-    try {
-      await getStackStatus(config.stack.name, ctx.target);
-      throw new AWSError(`Deployment '${ctx.name}' already exists; provisioning was not started`);
-    } catch (error) {
-      if (!(error instanceof StackNotFoundError)) throw error;
-    }
+  if (config.stack.name !== 'OpenclawStack-' + ctx.name)
+    throw new AWSError('Unexpected target stack name');
+  const requireAbsent = async (previousFailure?: unknown) => {
+    if (await lookupHostingStack(ctx.target, ctx.name))
+      throw (
+        previousFailure ??
+        new AWSError(`Deployment '${ctx.name}' already exists. Refusing to deploy over it.`)
+      );
   };
   await requireAbsent();
   if (restore) await assertRestoreSecretNamespace(ctx);
@@ -413,12 +378,12 @@ async function provisionDeployment(
         ? 'Installing the pinned runtime with the Gateway masked and inactive...'
         : 'Installing and verifying OpenClaw... (this may take up to 20 minutes)',
     );
-    await deployFreshStack(
-      config,
+    let previousFailure: unknown;
+    await withRetry(
       async () =>
         withCDKWorkspace(await operationEnvironment(), async ({ cwd, env }) => {
+          await requireAbsent(previousFailure);
           if (creation) {
-            await requireAbsent();
             if (!dispatched) await creation.record('deploy', { stackName: config.stack.name });
             dispatched = true;
           }
@@ -426,32 +391,37 @@ async function provisionDeployment(
             await seed.create('deploy', { stackName: config.stack.name });
             dispatched = true;
           }
-          return execa(
-            cdkBinary,
-            [
-              'deploy',
-              config.stack.name,
-              '--app',
-              getCDKAppCommand(cdkAppPath),
-              '--no-notices',
-              '--no-version-reporting',
-              '--no-rollback',
-              '--require-approval',
-              'never',
-              '--outputs-file',
-              outputsFile,
-              '--progress',
-              'events',
-            ],
-            {
-              env,
-              extendEnv: false,
-              cwd,
-              timeout: 25 * 60_000,
-            },
-          );
+          try {
+            await execa(
+              cdkBinary,
+              [
+                'deploy',
+                config.stack.name,
+                '--app',
+                getCDKAppCommand(cdkAppPath),
+                '--no-notices',
+                '--no-version-reporting',
+                '--no-rollback',
+                '--require-approval',
+                'never',
+                '--outputs-file',
+                outputsFile,
+                '--progress',
+                'events',
+              ],
+              {
+                env,
+                extendEnv: false,
+                cwd,
+                timeout: 25 * 60_000,
+              },
+            );
+          } catch (error) {
+            previousFailure = error;
+            throw error;
+          }
         }),
-      ctx.target,
+      { maxAttempts: 2, delayMs: 5000, shouldRetry: isRetryableError, operationName: 'CDK deploy' },
     );
     const verified = await creation?.confirm();
     const confirmAccess = async () => {

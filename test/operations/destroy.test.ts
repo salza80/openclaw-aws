@@ -276,6 +276,7 @@ it('previews all accounts before the first deletion and reports partial completi
     partition: 'aws',
     config: { ...ctx.config, aws: { region: target.region } },
     target: backupSource,
+    delivery: { job: { target: { roleId: backupSource.role.id } } },
   }));
   mocks.aux.mockResolvedValueOnce([]).mockRejectedValueOnce(Error('denied auxiliary'));
   await expect(prepareDestroy({ all: true })).rejects.toThrow(/denied auxiliary/);
@@ -288,6 +289,7 @@ it('previews all accounts before the first deletion and reports partial completi
       partition: 'aws',
       config: { ...ctx.config, aws: { region: target.region } },
       target: backupSource,
+      delivery: { job: { target: { roleId: backupSource.role.id } } },
     }))
     .mockImplementationOnce((operationId) => ({
       operationId,
@@ -296,6 +298,7 @@ it('previews all accounts before the first deletion and reports partial completi
       partition: 'aws',
       config: { ...ctx.config, aws: { region: target.region } },
       target: backupSource,
+      delivery: { job: { target: { roleId: backupSource.role.id } } },
     }));
   const batch = await prepareDestroy({ all: true });
   expect(batch.map((p) => p.review.account)).toEqual([
