@@ -4,6 +4,7 @@ import { GetParametersByPathCommand, PutParameterCommand } from '@aws-sdk/client
 import { makeCommandContext } from '../helpers/fixtures/command-context.js';
 const mocks = vi.hoisted(() => ({
   seed: vi.fn(),
+  lookup: vi.fn(),
   status: vi.fn(),
   ssm: vi.fn(),
   close: vi.fn(),
@@ -49,7 +50,7 @@ import {
   provisionInactiveTarget,
   deployDeployment,
 } from '../../src/operations/deployment.js';
-import { StackNotFoundError } from '../../src/cli/utils/errors.js';
+vi.mock('../../src/aws/deployment-ownership.js', () => ({ lookupHostingStack: mocks.lookup }));
 const restore = {
   operationId: '11111111-1111-1111-1111-111111111111',
   volumeGiB: 60,
@@ -62,8 +63,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.held = false;
   mocks.status.mockImplementation(async () => {
-    if (!mocks.execa.mock.calls.some(([, args]) => args[0] === 'deploy'))
-      throw new StackNotFoundError(ctx.config.stack.name, ctx.target.region);
     return {
       stackId,
       stackName: ctx.config.stack.name,
@@ -258,7 +257,7 @@ describe('inactive restore provisioning', () => {
     expect(mocks.execa).not.toHaveBeenCalled();
   });
   it('refuses an existing target stack without writing any secret', async () => {
-    mocks.status.mockResolvedValueOnce({ stackId, stackStatus: 'CREATE_COMPLETE' });
+    mocks.lookup.mockResolvedValueOnce({ stackId, stackStatus: 'CREATE_COMPLETE' });
     await expect(provisionRestoreTarget(ctx, { restore }, vi.fn())).rejects.toThrow(
       'already exists',
     );
@@ -378,9 +377,7 @@ it.each([0, 1])(
   },
 );
 it('does not deploy over a stack appearing during reservation', async () => {
-  mocks.status
-    .mockRejectedValueOnce(new StackNotFoundError(ctx.config.stack.name, ctx.target.region))
-    .mockResolvedValueOnce({ stackId });
+  mocks.lookup.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ stackId });
   await expect(
     deployDeployment(ctx, { apiProvider: 'anthropic-api-key', apiKey: 'private-one' }),
   ).rejects.toThrow(/already exists/);
@@ -396,4 +393,28 @@ it('pins a verified recovery target before waiting for SSM', async () => {
   await expect(provisionRestoreTarget(ctx, { restore }, vi.fn())).rejects.toThrow();
   expect(mocks.seed).toHaveBeenCalledWith('host', { stackId, instanceId: 'i-target' });
   expect(mocks.state).not.toHaveBeenCalled();
+});
+
+it.each(['restore', 'clone'])('refuses a stack appearing during %s reservation', async (kind) => {
+  mocks.lookup.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ StackId: stackId });
+  await expect(
+    provisionInactiveTarget(
+      ctx,
+      {
+        restore,
+        ...(kind === 'clone'
+          ? { clonedFrom: { pointId: '22222222-2222-2222-2222-222222222222' } }
+          : {}),
+      },
+      vi.fn(),
+    ),
+  ).rejects.toThrow(/already exists/);
+  expect(mocks.execa).toHaveBeenCalledTimes(1);
+  expect(mocks.seed.mock.calls.map(([key]) => key)).toEqual(['intent', 'reserved']);
+});
+it('stops before reservation on an incomplete stack read', async () => {
+  mocks.lookup.mockRejectedValue(Error('Incomplete stack inspection'));
+  await expect(provisionRestoreTarget(ctx, { restore }, vi.fn())).rejects.toThrow(/Incomplete/);
+  expect(mocks.ssm).not.toHaveBeenCalled();
+  expect(mocks.execa).not.toHaveBeenCalled();
 });

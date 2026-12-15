@@ -1,3 +1,4 @@
+import { getApiKeyParamName, getGatewayTokenParamName } from '../cli/utils/api-keys.js';
 import path from 'node:path';
 import { open } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -134,10 +135,21 @@ export function assertRecoveryPins(
   deletion: ArchiveDeletionPlan,
 ) {
   const { source } = deletion;
+  const gateway = getGatewayTokenParamName(owner.name);
+  const providers = deletion.parameters.map((p) => p.name).filter((name) => name !== gateway);
+  if (!record.delivery && providers.length)
+    throw new Error('Recovery credential inventory precedes delivery');
+  if ('credentials' in record) {
+    const selected = new Set(
+      record.credentials.providers.map((provider) => getApiKeyParamName(owner.name, provider)),
+    );
+    if (providers.some((name) => !selected.has(name)))
+      throw new Error('Clone credential inventory differs from the original selection');
+  }
   if (
     record.result &&
     !isDeepStrictEqual(
-      [`/openclaw/${owner.name}/gateway-token`, ...record.result.providerParameters].sort(),
+      [gateway, ...record.result.providerParameters].sort(),
       deletion.parameters.map((p) => p.name).sort(),
     )
   )

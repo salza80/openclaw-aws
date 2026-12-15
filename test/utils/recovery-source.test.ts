@@ -313,3 +313,10 @@ describe('source recovery ownership', () => {
     expect(mocks.remove).not.toHaveBeenCalled();
   });
 });
+
+it('refuses incomplete profile sharing results', async () => {
+  mocks.ec2
+    .mockResolvedValueOnce({ Reservations: [{ OwnerId: target.account, Instances: [host] }] })
+    .mockResolvedValueOnce({ Reservations: [{ Instances: [host] }], NextToken: 'more' });
+  await expect(inspectRecoverySource(ctx)).rejects.toThrow(/isolation/);
+});
