@@ -54,6 +54,7 @@ function bootstrap(
   const stack = new OpenClawStack(new App(), deployment ? `OpenclawStack-${name}` : 'TestStack', {
     restore,
     team,
+    createId: team?.operationId,
     env: { account: '123456789012', region: 'us-east-1' },
     apiProvider: provider,
     model: deployment?.model,
@@ -205,9 +206,19 @@ describe('EC2 bootstrap', () => {
       (statement) => statement.Effect === 'Deny' && actions(statement).includes('ssm:GetParameter'),
     );
     expect(deny.NotResource).toEqual(read.Resource);
+    expect(
+      statements.some(
+        (s) =>
+          s.Effect === 'Deny' &&
+          actions(s).includes('ssm:AddTagsToResource') &&
+          actions(s).includes('ssm:RemoveTagsFromResource'),
+      ),
+    ).toBe(true);
     expect(script).toContain('models auth paste-api-key');
     expect(script).not.toContain('/providers/*');
     expect(stack.tags.tagValues()).toMatchObject({
+      'openclaw-aws:create-id': team.operationId,
+      'openclaw-aws:deployment-name': 'test',
       'openclaw-aws:team-id': team.teamId,
       'openclaw-aws:team-create-id': team.operationId,
     });
@@ -235,6 +246,9 @@ describe('EC2 bootstrap', () => {
       volumeGiB: 60,
       runtime: { openclaw: OPENCLAW_VERSION, node: OPENCLAW_NODE_VERSION },
     });
+    expect(
+      statements.some((s) => s.Effect === 'Deny' && actions(s).includes('ssm:AddTagsToResource')),
+    ).toBe(false);
     expect(instance.Properties.BlockDeviceMappings[0].Ebs.VolumeSize).toBe(60);
     expect(instance.Properties.BlockDeviceMappings[0].Ebs.Encrypted).toBe(true);
     expect(script).toContain('phase restore-inactive');

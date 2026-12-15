@@ -43,6 +43,7 @@ vi.mock('../../src/aws/auxiliary-stacks.js', () => ({
 }));
 import {
   inspectRecoverySource,
+  inspectCreatedSource,
   removeSourceRecoveryAccess,
   sourceAccessIdentity,
   sourceHash,
@@ -116,6 +117,11 @@ beforeEach(() => {
   });
 });
 describe('source recovery ownership', () => {
+  it('pins a newly tagged creation independently of old observations and rejects a replacement', async () => {
+    await expect(inspectCreatedSource(ctx, stackId)).resolves.toMatchObject({ stackId });
+    expect(mocks.guard).toHaveBeenCalledWith(ctx);
+    await expect(inspectCreatedSource(ctx, stackId + '-other')).rejects.toThrow(/identity changed/);
+  });
   it('permits a verified stopped host only when explicitly inspecting for power control', async () => {
     mocks.ec2.mockResolvedValueOnce({
       Reservations: [

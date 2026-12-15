@@ -148,6 +148,10 @@ const plan = () => planArchiveDeletion(target, 'alpha', backupSource);
 const deletes = () =>
   mocks.cf.mock.calls.filter(([command]) => command.constructor.name === 'DeleteStackCommand');
 describe('owned archive AWS teardown', () => {
+  it('refuses incomplete SSM metadata instead of assuming an empty namespace', async () => {
+    mocks.ssm.mockResolvedValueOnce({});
+    await expect(plan()).rejects.toThrow(/inventory is incomplete/);
+  });
   it('accepts the metadata emitted by normal CDK deployment synthesis', async () => {
     const app = new App({ context: { 'aws:cdk:version-reporting': true } });
     const stack = new Stack(app, 'ArchiveMetadata', {

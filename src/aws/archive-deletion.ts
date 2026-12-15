@@ -111,7 +111,9 @@ export async function archiveParameters(
         }),
         { abortSignal: AbortSignal.timeout(30000) },
       );
-      for (const item of page.Parameters ?? []) {
+      if (!Array.isArray(page.Parameters))
+        throw new Error('AWS credential inventory is incomplete');
+      for (const item of page.Parameters) {
         const provider = item.Name?.slice(prefix.length).match(
           /^providers\/([a-z0-9-]+)\/api-key$/,
         )?.[1];
