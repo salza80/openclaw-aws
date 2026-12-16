@@ -99,6 +99,7 @@ describe('create workflow', () => {
       model: 'openrouter/openai/gpt-4.1-nano',
     });
     expect(mocks.target).toHaveBeenCalledWith({ region: 'eu-central-1', profile: 'work' });
+    expect(mocks.configure.mock.calls[0][1].hasProviderKey).toBe(true);
     expect(mocks.saved).toHaveBeenCalledOnce();
     expect(mocks.validate).toHaveBeenCalledWith(expect.anything(), testTarget, true);
     expect(mocks.deploy).toHaveBeenCalledWith(

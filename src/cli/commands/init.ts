@@ -89,6 +89,7 @@ export async function configureDeployment(
   options: {
     rejectExisting?: boolean;
     deployPrompt?: boolean;
+    hasProviderKey?: boolean;
     beforeSave?: (config: OpenClawConfig, name: string) => Promise<void>;
   } = {},
 ): Promise<{ config: OpenClawConfig; name: string } | undefined> {
@@ -363,21 +364,22 @@ export async function configureDeployment(
   // Show required environment variable
   const apiProvider = config.openclaw?.apiProvider || 'anthropic-api-key';
   const envVarName =
-    apiProvider === 'amazon-bedrock' ? undefined : apiProvider.toUpperCase().replace(/-/g, '_');
+    apiProvider === 'amazon-bedrock' || options.hasProviderKey
+      ? undefined
+      : apiProvider.toUpperCase().replace(/-/g, '_');
   if (envVarName) {
     console.log(`\n${chalk.yellow('⚠ Required before deployment:')}`);
     console.log(`  Set your API key: export ${envVarName}=your-api-key`);
     console.log(`  Or add it to .env: ${envVarName}=your-api-key`);
-  }
 
-  if (apiProvider === 'openrouter-api-key') {
-    console.log(`  Get your key: https://openrouter.ai/keys`);
-  } else if (apiProvider === 'anthropic-api-key') {
-    console.log(`  Get your key: https://console.anthropic.com/settings/keys`);
-  } else if (apiProvider === 'openai-api-key') {
-    console.log(`  Get your key: https://platform.openai.com/api-keys`);
+    if (apiProvider === 'openrouter-api-key') {
+      console.log(`  Get your key: https://openrouter.ai/keys`);
+    } else if (apiProvider === 'anthropic-api-key') {
+      console.log(`  Get your key: https://console.anthropic.com/settings/keys`);
+    } else if (apiProvider === 'openai-api-key') {
+      console.log(`  Get your key: https://platform.openai.com/api-keys`);
+    }
   }
-
   // Ask to deploy now
   if (!argv.yes && options.deployPrompt !== false) {
     console.log('');
