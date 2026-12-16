@@ -1,8 +1,17 @@
+import fs from 'node:fs';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { saveConfigByName } from '../../src/cli/utils/config.js';
+import {
+  getConfigRoot,
+  getConfigPathByName,
+  getOutputsPathByName,
+  loadConfigByName,
+  loadOutputsByName,
+  saveConfigByName,
+} from '../../src/cli/utils/config.js';
 import {
   listConfigNames,
   resolveConfig,
+  resolveOutputsPath,
   getCurrentName,
   setCurrentName,
 } from '../../src/cli/utils/config-store.js';
@@ -47,6 +56,34 @@ describe('config-store', () => {
 
   it('lists no configs when empty', () => {
     expect(listConfigNames()).toEqual([]);
+  });
+
+  it.each(['../escape', '../../escape', '/tmp/escape', '..\\escape', '.', '', 'a'.repeat(51)])(
+    'rejects the invalid local deployment name %j at every config/output path boundary',
+    (name) => {
+      for (const operation of [
+        getConfigPathByName,
+        getOutputsPathByName,
+        loadConfigByName,
+        loadOutputsByName,
+        resolveOutputsPath,
+        setCurrentName,
+      ])
+        expect(() => operation(name)).toThrow('Invalid deployment name');
+      expect(() => saveConfigByName(validConfig, name)).toThrow('Invalid deployment name');
+      expect(() => resolveConfig({ name })).toThrow('Invalid deployment name');
+      expect(fs.existsSync(getConfigRoot())).toBe(false);
+    },
+  );
+
+  it('does not make a malformed sole configuration the current selection', () => {
+    saveConfigByName(validConfig, 'alpha');
+    fs.renameSync(
+      getConfigPathByName('alpha'),
+      getConfigPathByName('alpha').replace('alpha.json', 'invalid_name.json'),
+    );
+    expect(() => resolveConfig()).toThrow('Invalid deployment name');
+    expect(getCurrentName()).toBeNull();
   });
 
   it('saves and lists configs by name', () => {

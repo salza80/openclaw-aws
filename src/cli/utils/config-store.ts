@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import {
+  assertConfigName,
   getConfigRoot,
   getConfigsDir,
   getConfigPathByName,
@@ -62,12 +63,13 @@ export function clearCurrentName(): void {
 }
 
 export function setCurrentName(name: string): void {
+  assertConfigName(name);
   ensureDirs();
   fs.writeFileSync(getCurrentPath(), JSON.stringify({ name }, null, 2));
 }
 
 export function resolveConfig(options: ConfigResolveOptions = {}): ResolvedConfig {
-  ensureDirs();
+  if (options.name !== undefined) assertConfigName(options.name);
   const available = listConfigNames();
   let name = options.name;
 
@@ -105,6 +107,7 @@ export function resolveConfig(options: ConfigResolveOptions = {}): ResolvedConfi
 }
 
 export function resolveOutputsPath(name: string): string {
+  const filename = getOutputsPathByName(name);
   ensureDirs();
-  return getOutputsPathByName(name);
+  return filename;
 }
