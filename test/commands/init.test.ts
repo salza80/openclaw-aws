@@ -45,6 +45,19 @@ describe('init command', () => {
     expect(fs.existsSync(getConfigPathByName('missing-model'))).toBe(false);
   });
 
+  it.each([true, false])(
+    'shows provider setup only if a key is still needed (resolved=%s)',
+    async (hasProviderKey) => {
+      const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await configureDeployment(
+        { name: 'alpha', yes: true, apiProvider: 'openrouter-api-key', region: 'eu-central-1' },
+        hasProviderKey ? { hasProviderKey: true, deployPrompt: false } : {},
+      );
+      const lines = JSON.stringify(output.mock.calls);
+      for (const text of ['Required before deployment', 'OPENROUTER_API_KEY', 'openrouter.ai/keys'])
+        expect(lines.includes(text)).toBe(!hasProviderKey);
+    },
+  );
   it('defaults name in non-interactive mode and sets current', async () => {
     await initCommand.handler?.({
       yes: true,
