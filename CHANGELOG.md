@@ -1,5 +1,26 @@
 # @salza80/openclaw-aws
 
+## 0.2.1
+
+### Patch Changes
+
+- baaad89: Validate local deployment paths and native archive roots, and harden GitHub Actions permissions and dependency pins.
+- 57a6e48: Resolve saved agent directories inside verified backup staging before native clone-policy inspection, including modular configuration files, so multi-agent previews do not probe the source host's paths on the client.
+- 57a6e48: Validate new Bedrock IAM reviews through their tagged change sets before AWS publishes stack tags, including safe review cancellation and host cleanup.
+- 2ed35d5: Skip API key setup instructions when create has already received a provider key. Standalone init still shows the setup steps.
+- ecc129d: Record fresh installation ownership before provisioning and reserve the Gateway credential before writing provider keys.
+- 57a6e48: Allow multiple named hosts in one AWS region by requiring IMDSv2 directly on each EC2 instance, avoiding a shared launch-template name.
+- 57a6e48: Accept OpenClaw's declared transient-file omissions in verified backups and archives while retaining full member coverage and omission-count validation.
+- 88309b0: Set the native bootstrap umask after switching to Ubuntu so sudo/PAM cannot create group-writable workspace and agent parents that block team setup.
+- 19b9c33: Require confirmed stack absence before provisioning and reject incomplete profile or unexpected recovery credential inventories.
+- 01daede: Keep local console requests open during bounded AWS/native previews that take longer than thirty seconds, so the browser receives its prepared review instead of a connection failure.
+- c178f23: Preserve independent ownership evidence during archive and verify restore and clone resources before cleanup.
+- 57a6e48: Wait briefly for a clone's newly attached target-credential read permission without retrying setup. Retain fixed nonsecret activation failure phases and native error categories in the private host result while preserving inactive-mask verification and uncertainty handling.
+- d014359: Review and verify the full AWS target before destruction. Use the original stack ARN, retain uncertain credentials and require explicit orphan cleanup.
+- 82360a8: Deliver installation through CloudFormation Init metadata so OpenRouter, logging and larger team setups do not exceed EC2's user-data limit. Preserve the existing authenticated fresh-install and inactive-restore readiness checks.
+- 57a6e48: Allow CLI and local-console start operations to verify and restart stopped instances while preserving immutable AWS ownership checks.
+- ec15063: Add shared ownership checks and resumable provider credential cleanup with Gateway deletion last.
+
 ## 0.2.0
 
 ### Minor Changes
