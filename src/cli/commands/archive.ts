@@ -147,7 +147,8 @@ export const archiveCommand: CommandModule<{}, Args> = {
       })
       .option('operation-id', {
         type: 'string',
-        describe: 'Stable archive UUID; required for inspect/resume/abort',
+        describe:
+          'Original vault operation UUID for inspect, resume or abort. Resume verifies the saved ownership record.',
       })
       .option('region', {
         type: 'string',

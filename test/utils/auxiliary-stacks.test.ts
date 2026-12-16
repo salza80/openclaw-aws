@@ -112,7 +112,18 @@ describe('independent recovery stack lifecycle', () => {
       }
       throw new Error('unexpected command');
     });
-    await removeOwnedRolePolicyStack(target, access, { pollMs: 0 });
+    const inventory: string[] = [];
+    await removeOwnedRolePolicyStack(target, access, { review: { mode: 'inspect', inventory } });
+    expect(inventory).toEqual([identity.StackId, changeSetId]);
+    expect(deleted).toBe(false);
+    await expect(
+      removeOwnedRolePolicyStack(target, access, { review: { mode: 'apply', inventory: [] } }),
+    ).rejects.toThrow(/Unreviewed/);
+    expect(deleted).toBe(false);
+    await removeOwnedRolePolicyStack(target, access, {
+      pollMs: 0,
+      review: { mode: 'apply', inventory },
+    });
     expect(deleted).toBe(true);
     expect(
       mocks.send.mock.calls.findIndex(([command]) => command instanceof GetTemplateCommand),

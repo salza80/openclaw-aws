@@ -1,3 +1,4 @@
+import { creationTags } from '../aws/creation-tags.js';
 import { Stack, StackProps, CfnOutput, RemovalPolicy } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import {
@@ -42,6 +43,7 @@ export interface OpenClawStackProps extends StackProps {
   cloudflareGatewayId?: string;
   restore?: RestoreBootstrap;
   team?: TeamBootstrap;
+  createId?: string;
 }
 
 export class OpenClawStack extends Stack {
@@ -49,10 +51,13 @@ export class OpenClawStack extends Stack {
     const restore = props.restore ? parseRestoreBootstrap(props.restore) : undefined;
     const team = props.team ? parseTeamBootstrap(props.team) : undefined;
     if (team && restore) throw new Error('Fresh team setup cannot be used for restore onboarding');
+    if (props.createId && (restore || (team && team.operationId !== props.createId)))
+      throw new Error('Conflicting stack ownership');
     super(scope, id, {
       ...props,
       tags: {
         ...props.tags,
+        ...(props.createId ? creationTags(props.config.projectName, props.createId) : {}),
         ...(restore ? { 'openclaw-aws:restore-id': restore.operationId } : {}),
         ...(team
           ? { 'openclaw-aws:team-id': team.teamId, 'openclaw-aws:team-create-id': team.operationId }
@@ -110,6 +115,23 @@ export class OpenClawStack extends Stack {
       assumedBy: new ServicePrincipal('ec2.amazonaws.com'),
       managedPolicies,
     });
+    // Recovery imports need the operation-scoped tagging grant in vault.ts.
+    if (!restore)
+      role.addToPolicy(
+        new PolicyStatement({
+          effect: Effect.DENY,
+          actions: [
+            'ssm:AddTagsToResource',
+            'ssm:RemoveTagsFromResource',
+            'cloudformation:UpdateStack',
+            'ec2:CreateTags',
+            'ec2:DeleteTags',
+            'iam:TagRole',
+            'iam:UntagRole',
+          ],
+          resources: ['*'],
+        }),
+      );
     const logGrant = logGroup?.grantWrite(role);
 
     const apiKeyParamArn = apiKeyParamName

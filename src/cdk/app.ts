@@ -73,6 +73,7 @@ const app = new cdk.App({ builtinCloudFormationValidation: !destroyOnly });
 // Build stack props
 const stackProps: OpenClawStackProps = {
   restore,
+  createId: !restore && !destroyOnly ? process.env.OPENCLAW_CREATE_ID : undefined,
   team: process.env.OPENCLAW_TEAM_BOOTSTRAP
     ? parseTeamBootstrap(JSON.parse(process.env.OPENCLAW_TEAM_BOOTSTRAP))
     : undefined,

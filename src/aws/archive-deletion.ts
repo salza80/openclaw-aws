@@ -9,7 +9,7 @@ import {
 } from '@aws-sdk/client-cloudformation';
 import { EC2Client, DescribeInstancesCommand, DescribeVolumesCommand } from '@aws-sdk/client-ec2';
 import { IAMClient, GetRoleCommand, GetInstanceProfileCommand } from '@aws-sdk/client-iam';
-import { SSMClient, DescribeParametersCommand, DeleteParameterCommand } from '@aws-sdk/client-ssm';
+import { SSMClient, DescribeParametersCommand } from '@aws-sdk/client-ssm';
 import { awsClientConfig, type AwsTarget } from './target.js';
 import {
   removeSourceRecoveryAccess,
@@ -111,7 +111,9 @@ export async function archiveParameters(
         }),
         { abortSignal: AbortSignal.timeout(30000) },
       );
-      for (const item of page.Parameters ?? []) {
+      if (!Array.isArray(page.Parameters))
+        throw new Error('AWS credential inventory is incomplete');
+      for (const item of page.Parameters) {
         const provider = item.Name?.slice(prefix.length).match(
           /^providers\/([a-z0-9-]+)\/api-key$/,
         )?.[1];
@@ -122,7 +124,9 @@ export async function archiveParameters(
           !item.ARN ||
           item.ARN !==
             `arn:${target.arn.split(':')[1]}:ssm:${target.region}:${target.account}:parameter${item.Name}` ||
+          !Number.isSafeInteger(item.Version) ||
           !item.Version ||
+          item.Version < 1 ||
           !item.LastModifiedDate ||
           result.some((p) => p.name === item.Name)
         )
@@ -136,6 +140,8 @@ export async function archiveParameters(
       }
       if (result.length > 100)
         throw new Error('Archive credential namespace exceeds its supported bound');
+      if (page.NextToken !== undefined && (!page.NextToken || typeof page.NextToken !== 'string'))
+        throw new Error('Invalid parameter pagination');
       next = page.NextToken;
       if (next && tokens.has(next)) throw new Error('Archive credential inventory repeated a page');
       if (next) tokens.add(next);
@@ -149,6 +155,7 @@ export async function planArchiveDeletion(
   target: AwsTarget,
   deploymentName: string,
   source: RecoverySource,
+  options: { allowStopped?: boolean } = {},
 ): Promise<ArchiveDeletionPlan> {
   const ec2 = new EC2Client(awsClientConfig(target));
   try {
@@ -161,7 +168,8 @@ export async function planArchiveDeletion(
     const volumeId = disks?.[0]?.Ebs?.VolumeId;
     if (
       host?.InstanceId !== source.instanceId ||
-      host.State?.Name !== 'running' ||
+      (host.State?.Name !== 'running' &&
+        !(options.allowStopped && host.State?.Name === 'stopped')) ||
       host.IamInstanceProfile?.Arn !== source.profile.arn ||
       disks?.length !== 1 ||
       disks[0].DeviceName !== host.RootDeviceName ||
@@ -246,7 +254,20 @@ async function roleIdentity(target: AwsTarget, source: RecoverySource) {
 /** Only the archive operation calls this, after a committed verified recovery
  * point, a fresh native teardown certificate, and independent remote intent.
  */
-export async function deleteArchivedStack(target: AwsTarget, plan: ArchiveDeletionPlan) {
+export async function deleteArchivedStack(
+  target: AwsTarget,
+  plan: ArchiveDeletionPlan,
+  auxiliary?: string[],
+) {
+  return deleteOwnedStack(target, plan, auxiliary);
+}
+
+/** Call under the deployment lock after the approved resource inventory is revalidated. */
+export async function deleteOwnedStack(
+  target: AwsTarget,
+  plan: ArchiveDeletionPlan,
+  auxiliary?: string[],
+) {
   const source = plan.source;
   if (
     !source.stackId.startsWith(
@@ -287,7 +308,12 @@ export async function deleteArchivedStack(target: AwsTarget, plan: ArchiveDeleti
       )
         throw new Error('Archive source instance was replaced');
       await roleIdentity(target, source);
-      await removeSourceRecoveryAccess(target, source.stackId);
+      if (auxiliary)
+        await removeSourceRecoveryAccess(target, source.stackId, {
+          review: { mode: 'apply', inventory: auxiliary },
+          expectedRole: source.role,
+        });
+      else await removeSourceRecoveryAccess(target, source.stackId);
       await client.send(new DeleteStackCommand({ StackName: source.stackId }), {
         abortSignal: AbortSignal.timeout(30000),
       });
@@ -340,31 +366,5 @@ export async function auditArchivedCompute(target: AwsTarget, plan: ArchiveDelet
   } finally {
     cf.destroy();
     ec2.destroy();
-  }
-}
-export async function deleteArchivedParameters(target: AwsTarget, plan: ArchiveDeletionPlan) {
-  await auditArchivedCompute(target, plan);
-  const current = await archiveParameters(target, plan.deploymentName);
-  if (current.some((p) => !plan.parameters.some((saved) => isDeepStrictEqual(saved, p))))
-    throw new Error('Source credential ownership changed; nothing was deleted');
-  const gateway = `/openclaw/${plan.deploymentName}/gateway-token`;
-  if (current.some((p) => p.name !== gateway) && !current.some((p) => p.name === gateway))
-    throw new Error('Source credential namespace reservation is missing; nothing was deleted');
-  const client = new SSMClient(awsClientConfig(target));
-  try {
-    for (const item of [
-      ...current.filter((p) => p.name !== gateway),
-      ...current.filter((p) => p.name === gateway),
-    ]) {
-      try {
-        await client.send(new DeleteParameterCommand({ Name: item.name }), {
-          abortSignal: AbortSignal.timeout(30000),
-        });
-      } catch (error) {
-        if (!(error instanceof Error) || error.name !== 'ParameterNotFound') throw error;
-      }
-    }
-  } finally {
-    client.destroy();
   }
 }

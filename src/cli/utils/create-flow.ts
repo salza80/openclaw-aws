@@ -92,6 +92,7 @@ export async function createFreshDeployment(
     {
       rejectExisting: true,
       deployPrompt: false,
+      hasProviderKey: Boolean(apiKey),
       beforeSave: async (config, name) => {
         const target = await resolveAwsTarget(config.aws);
         try {

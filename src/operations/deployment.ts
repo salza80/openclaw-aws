@@ -1,3 +1,6 @@
+import { lookupHostingStack } from '../aws/deployment-ownership.js';
+import { ownershipJournal } from './ownership-record.js';
+import { beginCreation } from './creation.js';
 import { execa } from 'execa';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -15,7 +18,7 @@ import { GetParametersByPathCommand, PutParameterCommand } from '@aws-sdk/client
 import { createSsmClient } from '../cli/utils/aws-clients.js';
 import { getApiKeyParamName, getGatewayTokenParamName } from '../cli/utils/api-keys.js';
 import { getStackStatus, getInstanceIdFromStack, waitForSSM } from '../cli/utils/aws.js';
-import { AWSError, StackNotFoundError, withRetry, isRetryableError } from '../cli/utils/errors.js';
+import { AWSError, withRetry, isRetryableError } from '../cli/utils/errors.js';
 import { getCDKBinary, getCDKAppCommand, withCDKWorkspace } from '../cli/utils/cdk.js';
 import { resolveOutputsPath } from '../cli/utils/config-store.js';
 import { validateConfig, validateProvisioningConfig } from '../cli/utils/config-validation.js';
@@ -48,57 +51,38 @@ function isProviderInventoryValid(
   );
 }
 
-async function storeApiKey(
-  configName: string,
-  provider: ApiKeyProvider,
-  apiKey: string,
-  region: AwsLocation,
-): Promise<string> {
-  const client = createSsmClient(region);
-  const paramName = getApiKeyParamName(configName, provider);
+async function storeCredential(
+  ctx: CommandContext,
+  name: string,
+  value: string,
+  description: string,
+  index: number,
+  creation?: Awaited<ReturnType<typeof beginCreation>>,
+  restoreId?: string,
+) {
+  const client = createSsmClient(ctx.target);
   try {
-    await client.send(
+    await creation?.record('write-' + index, { name });
+    const result = await client.send(
       new PutParameterCommand({
-        Name: paramName,
-        Value: apiKey,
+        Name: name,
+        Value: value,
         Type: 'SecureString',
         Overwrite: false,
-        Description: `OpenClaw API key for ${configName} (${provider})`,
+        Description: description,
+        Tags: creation
+          ? Object.entries(creation.tags).map(([Key, Value]) => ({ Key, Value }))
+          : [{ Key: 'openclaw-aws:restore-id', Value: restoreId }],
       }),
+      { abortSignal: AbortSignal.timeout(30000) },
     );
+    if (creation) {
+      if (result?.Version !== 1) throw new Error('Fresh parameter creation was not confirmed');
+      await creation.record('created-' + index, { name, version: result.Version });
+    }
   } finally {
     client.destroy();
   }
-
-  return paramName;
-}
-
-async function storeGatewayToken(
-  configName: string,
-  token: string,
-  region: AwsLocation,
-  restoreOperationId?: string,
-): Promise<string> {
-  const client = createSsmClient(region);
-  const paramName = getGatewayTokenParamName(configName);
-  try {
-    await client.send(
-      new PutParameterCommand({
-        Name: paramName,
-        Value: token,
-        Type: 'SecureString',
-        Overwrite: false,
-        Description: `OpenClaw gateway token for ${configName}`,
-        ...(restoreOperationId
-          ? { Tags: [{ Key: 'openclaw-aws:restore-id', Value: restoreOperationId }] }
-          : {}),
-      }),
-    );
-  } finally {
-    client.destroy();
-  }
-
-  return paramName;
 }
 
 async function confirmDeploymentAccess(config: OpenClawConfig, target: AwsLocation): Promise<void> {
@@ -170,43 +154,6 @@ export function rejectFailedStack(
   }
 }
 
-async function deployFreshStack(
-  config: OpenClawConfig,
-  operation: () => Promise<unknown>,
-  target: AwsLocation,
-): Promise<void> {
-  let attempted = false;
-  let previousFailure: unknown;
-  await withRetry(
-    async () => {
-      if (attempted) {
-        let missing = false;
-        try {
-          await getStackStatus(config.stack.name, target);
-        } catch (error) {
-          if (!(error instanceof StackNotFoundError)) throw error;
-          missing = true;
-        }
-        // A failed creation is preserved for diagnosis; retry only before a stack exists.
-        if (!missing) throw previousFailure;
-      }
-      attempted = true;
-      try {
-        await operation();
-      } catch (error) {
-        previousFailure = error;
-        throw error;
-      }
-    },
-    {
-      maxAttempts: 2,
-      delayMs: 5000,
-      shouldRetry: isRetryableError,
-      operationName: 'CDK deploy',
-    },
-  );
-}
-
 type FreshProvision = FreshProviderCredentials & {
   mode: 'fresh';
   progress?: (message: string) => void;
@@ -236,7 +183,7 @@ export async function deployDeployment(
     progress: options.progress,
     mode: 'fresh',
     team: options.team === undefined ? undefined : parseTeamBootstrap(options.team),
-    additionalCredentials: options.additionalCredentials,
+    additionalCredentials: { ...options.additionalCredentials },
   };
   const initial =
     options.initialBedrock === undefined
@@ -341,12 +288,16 @@ async function provisionDeployment(
     throw new Error('Provisioning credentials differ from the captured initial provider');
   assertDeploymentTarget({ ...ctx, config });
   // Recheck immediately before writing secrets: planning may have taken minutes.
-  try {
-    await getStackStatus(config.stack.name, ctx.target);
-    throw new AWSError(`Deployment '${ctx.name}' already exists; provisioning was not started`);
-  } catch (error) {
-    if (!(error instanceof StackNotFoundError)) throw error;
-  }
+  if (config.stack.name !== 'OpenclawStack-' + ctx.name)
+    throw new AWSError('Unexpected target stack name');
+  const requireAbsent = async (previousFailure?: unknown) => {
+    if (await lookupHostingStack(ctx.target, ctx.name))
+      throw (
+        previousFailure ??
+        new AWSError(`Deployment '${ctx.name}' already exists. Refusing to deploy over it.`)
+      );
+  };
+  await requireAbsent();
   if (restore) await assertRestoreSecretNamespace(ctx);
   const cdkBinary = getCDKBinary();
   try {
@@ -356,6 +307,16 @@ async function provisionDeployment(
   }
   // Resolve a long-lived snapshot before any secret writes.
   const privateValues = new Set<string>([apiKey, ...Object.values(additionalCredentials)]);
+  const providers: ApiKeyProvider[] =
+    options.mode === 'fresh' && options.apiProvider !== 'amazon-bedrock'
+      ? [options.apiProvider]
+      : [];
+  providers.push(...(team?.providers ?? []));
+  const names = [
+    getGatewayTokenParamName(ctx.name),
+    ...providers.map((provider) => getApiKeyParamName(ctx.name, provider)),
+  ];
+  let creation: Awaited<ReturnType<typeof beginCreation>> | undefined;
   const operationEnvironment = async () => {
     const environment = await ctx.target.environment(30 * 60_000);
     for (const key of ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN']) {
@@ -366,6 +327,7 @@ async function provisionDeployment(
       OPENCLAW_CONFIG_NAME: ctx.name,
       OPENCLAW_CDK_OPERATION: restore ? 'restore' : 'deploy',
       OPENCLAW_RESTORE_BOOTSTRAP: restore ? JSON.stringify(restore) : undefined,
+      OPENCLAW_CREATE_ID: creation?.id,
       OPENCLAW_TEAM_BOOTSTRAP: team ? JSON.stringify(team) : undefined,
       OPENCLAW_CONFIG_SNAPSHOT: snapshot,
       CDK_DISABLE_VERSION_CHECK: 'true',
@@ -377,57 +339,108 @@ async function provisionDeployment(
   const cdkAppPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../cdk/app.js');
   const outputsFile = resolveOutputsPath(ctx.name);
   try {
-    if (options.mode === 'fresh' && options.apiProvider !== 'amazon-bedrock')
-      await storeApiKey(ctx.name, options.apiProvider, apiKey, ctx.target);
-    for (const [provider, key] of Object.entries(additionalCredentials))
-      await storeApiKey(ctx.name, provider as ApiKeyProvider, key, ctx.target);
+    const seed = restore ? ownershipJournal('recovery-seeds', restore.operationId) : undefined;
+    if (!restore) creation = await beginCreation(ctx, names, team?.operationId);
+    else
+      await seed!.create('intent', {
+        id: restore.operationId,
+        name: ctx.name,
+        account: ctx.target.account,
+        region: ctx.target.region,
+        partition: ctx.target.arn.split(':')[1],
+      });
     const gatewayToken = crypto.randomBytes(24).toString('hex');
     privateValues.add(gatewayToken);
-    await storeGatewayToken(ctx.name, gatewayToken, ctx.target, restore?.operationId);
+    await storeCredential(
+      ctx,
+      names[0],
+      gatewayToken,
+      `OpenClaw gateway token for ${ctx.name}`,
+      0,
+      creation,
+      restore?.operationId,
+    );
+    for (const [index, provider] of providers.entries()) {
+      const value = additionalCredentials[provider] ?? apiKey;
+      await storeCredential(
+        ctx,
+        names[index + 1],
+        value,
+        `OpenClaw API key for ${ctx.name} (${provider})`,
+        index + 1,
+        creation,
+      );
+    }
+    await seed?.create('reserved', { name: names[0] });
+    let dispatched = false;
     options.progress?.(
       restore
         ? 'Installing the pinned runtime with the Gateway masked and inactive...'
         : 'Installing and verifying OpenClaw... (this may take up to 20 minutes)',
     );
-    await deployFreshStack(
-      config,
+    let previousFailure: unknown;
+    await withRetry(
       async () =>
-        withCDKWorkspace(await operationEnvironment(), async ({ cwd, env }) =>
-          execa(
-            cdkBinary,
-            [
-              'deploy',
-              config.stack.name,
-              '--app',
-              getCDKAppCommand(cdkAppPath),
-              '--no-notices',
-              '--no-version-reporting',
-              '--no-rollback',
-              '--require-approval',
-              'never',
-              '--outputs-file',
-              outputsFile,
-              '--progress',
-              'events',
-            ],
-            {
-              env,
-              extendEnv: false,
-              cwd,
-              timeout: 25 * 60_000,
-            },
-          ),
-        ),
-      ctx.target,
+        withCDKWorkspace(await operationEnvironment(), async ({ cwd, env }) => {
+          await requireAbsent(previousFailure);
+          if (creation) {
+            if (!dispatched) await creation.record('deploy', { stackName: config.stack.name });
+            dispatched = true;
+          }
+          if (seed && !dispatched) {
+            await seed.create('deploy', { stackName: config.stack.name });
+            dispatched = true;
+          }
+          try {
+            await execa(
+              cdkBinary,
+              [
+                'deploy',
+                config.stack.name,
+                '--app',
+                getCDKAppCommand(cdkAppPath),
+                '--no-notices',
+                '--no-version-reporting',
+                '--no-rollback',
+                '--require-approval',
+                'never',
+                '--outputs-file',
+                outputsFile,
+                '--progress',
+                'events',
+              ],
+              {
+                env,
+                extendEnv: false,
+                cwd,
+                timeout: 25 * 60_000,
+              },
+            );
+          } catch (error) {
+            previousFailure = error;
+            throw error;
+          }
+        }),
+      { maxAttempts: 2, delayMs: 5000, shouldRetry: isRetryableError, operationName: 'CDK deploy' },
     );
-    options.progress?.('Confirming SSM access...');
-    await confirmDeploymentAccess(config, ctx.target);
+    const verified = await creation?.confirm();
+    const confirmAccess = async () => {
+      options.progress?.('Confirming SSM access...');
+      await confirmDeploymentAccess(config, ctx.target);
+    };
+    if (!restore) await confirmAccess();
     if (!fs.existsSync(outputsFile)) {
       if (restore)
         throw new AWSError('Restore target outputs are missing; the Gateway remains masked');
+      if (verified) throw new AWSError('Fresh stack outputs are missing');
       return {};
     }
     const outputs = JSON.parse(fs.readFileSync(outputsFile, 'utf8'))[config.stack.name] ?? {};
+    if (
+      verified &&
+      (outputs.DeploymentId !== verified.stackId || outputs.InstanceId !== verified.instanceId)
+    )
+      throw new Error('Fresh deployment outputs do not match verified ownership');
     if (restore) {
       const actual = await getStackStatus(config.stack.name, ctx.target);
       if (
@@ -442,6 +455,8 @@ async function provisionDeployment(
           'Restore target outputs do not match the live AWS identity; the Gateway remains masked',
         );
     }
+    await seed?.create('host', { stackId: outputs.DeploymentId, instanceId: outputs.InstanceId });
+    if (restore) await confirmAccess();
     recordDeploymentState(
       ctx,
       {

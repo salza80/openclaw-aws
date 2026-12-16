@@ -1,4 +1,15 @@
-import { createHash } from 'node:crypto';
+import { ownershipJournal } from './ownership-record.js';
+import { inspectInstallation } from './hosting-ownership.js';
+import {
+  assertOwner,
+  inspectOwnedHost,
+  lookupHostingStack,
+  verifyStackOwner,
+  type DeploymentOwner,
+} from '../aws/deployment-ownership.js';
+import { cleanupCredentials, type CleanupJournal } from '../aws/credential-cleanup.js';
+import { inspectSourceAccess } from '../aws/recovery-source.js';
+import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,11 +38,9 @@ import {
 } from '../aws/recovery-delivery.js';
 import { recoveryStore, parseVaultUri } from '../aws/recovery-store.js';
 import {
-  planArchiveDeletion,
   assertArchiveDeletionCurrent,
   deleteArchivedStack,
   auditArchivedCompute,
-  deleteArchivedParameters,
   type ArchiveDeletionPlan,
 } from '../aws/archive-deletion.js';
 import { asUbuntu, shellQuote } from '../openclaw/commands.js';
@@ -70,6 +79,7 @@ export interface ArchivePlan {
   config: OpenClawConfig;
   deleteConfig: boolean;
   expectedMembers: ArchiveMember[];
+  owner: DeploymentOwner;
   deletion: ArchiveDeletionPlan;
 }
 export interface ArchiveResult {
@@ -163,7 +173,11 @@ export async function planArchive(
 ): Promise<ArchivePlan> {
   const operationId = backupOperationId(options.operationId);
   parseVaultUri(options.vaultUri);
-  const source = await inspectRecoverySource(ctx);
+  const { plan } = await inspectInstallation(ctx);
+  const { source } = plan.deletion;
+  const running = await inspectRecoverySource(ctx);
+  if (running.stackId !== source.stackId || running.instanceId !== source.instanceId)
+    throw new Error('Archive source changed before approval');
   assertIndependentVault(source, await readRecoveryVault(ctx.target, options.vaultUri));
   const members = archiveMemberIdentity(
     parseMembers(
@@ -190,7 +204,8 @@ export async function planArchive(
     config: snapshot(ctx.config),
     deleteConfig: options.deleteConfig ?? true,
     expectedMembers: members,
-    deletion: await planArchiveDeletion(ctx.target, ctx.name, source),
+    owner: plan.owner,
+    deletion: plan.deletion,
   };
 }
 function parsePlan(value: unknown, target: AwsTarget, uri: string, id: string): ArchivePlan {
@@ -251,7 +266,19 @@ function parsePlan(value: unknown, target: AwsTarget, uri: string, id: string): 
       throw new Error('Archive credential receipt is invalid');
     return { name, arn, version: p.version as number, modifiedAt: p.modifiedAt as string };
   });
+  const ownership = object(row.owner);
+  const owner: DeploymentOwner = {
+    name,
+    id: textField(ownership.id, 36),
+    kind: ownership.kind as DeploymentOwner['kind'],
+    partition: textField(ownership.partition),
+    account: textField(ownership.account),
+    region: textField(ownership.region),
+  };
+  if (ownership.name !== name) throw new Error('Archive ownership name changed');
+  assertOwner(target, owner, host.stackId);
   const result: ArchivePlan = {
+    owner,
     schemaVersion: 1,
     kind: 'openclaw-aws-archive',
     operationId: id,
@@ -443,6 +470,47 @@ function result(
     cloneCommand: `openclaw-aws clone ${recovery} --name ${plan.name.slice(0, 45)}-copy`,
   };
 }
+export function archiveCleanupJournal(
+  store: ReturnType<typeof recoveryStore>,
+  id: string,
+): CleanupJournal {
+  return {
+    async read(name) {
+      const row = await store.read(key(id, 'credential-' + name), {
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!row) return undefined;
+      const entry = object(row.value);
+      if (typeof entry.claim !== 'string' || !entry.value)
+        throw new Error('Archive cleanup claim is invalid');
+      return entry.value;
+    },
+    async create(name, value) {
+      // Identical immutable writes can be adopted by the vault. Each competing
+      // caller therefore needs its own claim, including after a lost response.
+      await store.putImmutable(
+        key(id, 'credential-' + name),
+        { claim: randomUUID(), value },
+        { signal: AbortSignal.timeout(30000) },
+      );
+    },
+  };
+}
+async function fenceArchive(plan: ArchivePlan, committed: boolean) {
+  const journal = ownershipJournal('teardowns', plan.owner.id);
+  const prior = await journal.read('intent');
+  const claim = { archiveId: plan.operationId, vaultUri: plan.vaultUri };
+  if (prior && !isDeepStrictEqual(prior, claim))
+    throw new Error('Another teardown already owns this deployment');
+  // A different client can finish from the vault. The original workspace
+  // must never use its creation receipt as a second deletion journal.
+  if (!(await journal.read('archive'))) await journal.create('archive', { ownerId: plan.owner.id });
+  if (committed && !prior) await journal.create('intent', claim);
+}
+
+async function recheckArchive(ctx: CommandContext, plan: ArchivePlan) {
+  await inspectOwnedHost(ctx, plan.owner, plan.deletion.source.stackId, plan.deletion);
+}
 async function finish(
   ctx: CommandContext,
   plan: ArchivePlan,
@@ -458,6 +526,9 @@ async function finish(
   const committed = await store.read(key(plan.operationId, 'destroy-intent'));
   const certificate = {
     operationId: plan.operationId,
+    ownershipDigest: createHash('sha256')
+      .update(JSON.stringify([plan.owner, plan.deletion]))
+      .digest('hex'),
     requestDigest: backupJobDigest(point.job),
     captureDigest: archiveCaptureDigest(point.capture, point.job),
   };
@@ -469,6 +540,7 @@ async function finish(
     try {
       await verifyBackup(ctx.target, plan.vaultUri, plan.operationId);
       await assertArchiveDeletionCurrent(ctx.target, plan.deletion);
+      await recheckArchive(ctx, plan);
     } catch {
       if (commitAttempt)
         throw new Error(
@@ -502,9 +574,22 @@ async function finish(
       throw new Error('Native teardown commitment does not match the retained recovery point');
     await store.putImmutable(key(plan.operationId, 'destroy-intent'), certificate);
   }
-  await deleteArchivedStack(ctx.target, plan.deletion);
+  await fenceArchive(plan, true);
+  const live = await lookupHostingStack(ctx.target, plan.name);
+  if (live) {
+    const status = await verifyStackOwner(ctx.target, plan.owner, plan.deletion.source.stackId);
+    if (status !== 'DELETE_IN_PROGRESS') {
+      await recheckArchive(ctx, plan);
+      const auxiliary = await inspectSourceAccess(ctx.target, plan.deletion.source);
+      await deleteArchivedStack(ctx.target, plan.deletion, auxiliary);
+    } else await deleteArchivedStack(ctx.target, plan.deletion, []);
+  }
   await auditArchivedCompute(ctx.target, plan.deletion);
-  await deleteArchivedParameters(ctx.target, plan.deletion);
+  await cleanupCredentials(
+    ctx.target,
+    { kind: 'host', owner: plan.owner, deletion: plan.deletion },
+    archiveCleanupJournal(store, plan.operationId),
+  );
   const localConfig = localCleanup(ctx, plan);
   const existing = await store.read(key(plan.operationId, 'completed'));
   const completedAt = existing
@@ -527,6 +612,7 @@ async function execute(
   lock: DeploymentLease,
   preparation?: BackupPreparation,
 ) {
+  await fenceArchive(plan, false);
   const current = await inspectRecoverySource(ctx);
   if (
     current.stackId !== plan.deletion.source.stackId ||
@@ -545,11 +631,17 @@ async function execute(
     throw new Error(
       'Archive was aborted; create a new operation instead of reusing its final backup',
     );
+  await recheckArchive(ctx, plan);
   let prepared = preparation;
   const point = await createBackup(ctx, {
     vaultUri: plan.vaultUri,
     operationId: plan.operationId,
     label: 'archive',
+    expectedSource: {
+      stackId: current.stackId,
+      instanceId: current.instanceId,
+      roleId: current.role.id,
+    },
     archive: { deploymentName: plan.name, expectedMembers: plan.expectedMembers },
     lock,
     preparation,
@@ -577,6 +669,7 @@ export async function createArchive(
   return withDeploymentLock(ctx, async (lock) => {
     const store = recoveryStore(ctx.target, plan.vaultUri);
     try {
+      await fenceArchive(plan, false);
       await store.putImmutable(key(plan.operationId, 'intent'), plan);
       cache(plan, 'intent', plan);
       return await execute(ctx, plan, store, lock);

@@ -169,6 +169,8 @@ export const restoreCommand: CommandModule<{}, RestoreArgs> = {
   builder: (yargs) =>
     yargs
       .positional('action', {
+        describe:
+          'Cleanup checks the original operation, host and credential ownership. Keep the local journal for retries.',
         type: 'string',
         choices: ['stage', 'resume', 'activate', 'inspect', 'cleanup'] as const,
         default: 'stage',

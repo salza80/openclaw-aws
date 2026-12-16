@@ -103,3 +103,30 @@ npm test
 ```
 
 [Repository guidance](AGENTS.md) · [OpenClaw documentation](https://docs.openclaw.ai/) · [MIT license](LICENSE)
+
+### Fresh deployment ownership
+
+Keep the private `.openclaw-aws/creations/<uuid>` directory, including after interrupted setup. It records intended parameter names, write progress and verified AWS identities without key values. Fresh provisioning reserves the Gateway parameter first. A failed operation can leave resources behind. Inspect the original operation before retrying.
+
+In addition to provisioning permissions, the operator needs SSM parameter metadata and tag access (`DescribeParameters`, `ListTagsForResource`, `AddTagsToResource`), CloudFormation stack, template and resource reads, EC2 instance and volume reads, and IAM role and instance profile reads. Permit stack creation with tags and tagging of its resources. Restrict changes to ownership tags and parameter replacement to trusted administrators.
+
+Use the generated stack name `OpenclawStack-<deployment>`. The CLI checks stack absence immediately before CDK deployment. Keep other writers out of the selected stack and parameter namespace during provisioning. Independent AWS writes can race a preflight check.
+
+SSM deletion accepts a name without a version condition. An inventory check cannot make deletion atomic. Restrict permission to retag, delete and recreate managed parameters, and exclude other writers during cleanup. If a delete response is lost, preserve the private operation journal. An outstanding delete with a still-visible name requires inspection before further cleanup.
+
+### Destroy and interrupted cleanup
+
+`openclaw-aws destroy --name personal` deletes instance data without a backup. Use archive to retain work. The review identifies the account, region, original stack, host resources, operation ID and parameter names. Use `--delete-config` to remove an unchanged configuration after successful cleanup. Otherwise the local configuration stays. `--all` reviews all configured targets before asking for **DESTROY ALL**. Each target is rechecked under lock. A later failure stops the batch and reports completed targets. `--force` skips only a single host prompt.
+
+A missing stack never automatically deletes credentials. To review leftovers, run `openclaw-aws destroy --orphan <operation-uuid>` in the original working directory. Use the UUID from the review or inspect the nonsecret intent in `.openclaw-aws/creations/<uuid>`. This path also works before a configuration was saved. It requires evidence that CDK was never dispatched or that the original stack, host and disk are gone. It cannot remove a host. Type **CLEAN UP** only after reviewing the target. Preserve `.openclaw-aws/teardowns` for retries.
+
+If a delete response was lost, retry orphan review to verify the remaining inventory. An unresolved intent with the parameter still present stops automatic cleanup. Inspect CloudTrail, SSM ownership and the original operation with an AWS administrator before further action. Never remove the journal to force a retry. Independent vaults, keys and shared infrastructure can continue to incur charges.
+
+### Live acceptance checklist for ownership changes
+
+[Issue #44](https://github.com/salza80/openclaw-aws/issues/44) requires its own approved disposable account, region, names and resource types, spend cap, deadline and cleanup scope. Keep it open until evidence is recorded.
+
+- Record redacted inventories before and after each scenario. Never include secret values or session tokens.
+- Verify single and mixed-provider teams, interrupted creation, orphan review, and refusal of same-name replacements and ambiguous bulk targets.
+- Archive a disposable host, resume from an empty directory and verify restore and clone cleanup. Confirm foreign resources remain unchanged.
+- Account for all stacks, reviews, EC2 hosts, disks, role policies, networking, logs and parameters. Record retained vaults, key versions and costs. Purge only resources explicitly authorized for removal. Report unrun cases separately.
