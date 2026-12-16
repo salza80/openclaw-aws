@@ -269,9 +269,8 @@ export function parseCapture(value: unknown): NativeCaptureSummary {
     },
   };
 }
-export function parseVerification(value: unknown): NativeVerification {
-  const row = object(value);
-  const archiveRoot = textField(row.archiveRoot, 256);
+export function parseArchiveRoot(value: unknown): string {
+  const archiveRoot = textField(value, 256);
   if (
     archiveRoot === '.' ||
     archiveRoot === '..' ||
@@ -282,6 +281,11 @@ export function parseVerification(value: unknown): NativeVerification {
     )
   )
     throw new Error('Native archive root must be a single safe directory name');
+  return archiveRoot;
+}
+export function parseVerification(value: unknown): NativeVerification {
+  const row = object(value);
+  const archiveRoot = parseArchiveRoot(row.archiveRoot);
   if (
     row.ok !== true ||
     row.runtimeVersion !== OPENCLAW_VERSION ||

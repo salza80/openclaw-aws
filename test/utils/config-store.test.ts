@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
+  getConfigRoot,
   getConfigPathByName,
   getOutputsPathByName,
   loadConfigByName,
@@ -9,6 +11,7 @@ import {
 import {
   listConfigNames,
   resolveConfig,
+  resolveOutputsPath,
   getCurrentName,
   setCurrentName,
 } from '../../src/cli/utils/config-store.js';
@@ -63,11 +66,25 @@ describe('config-store', () => {
         getOutputsPathByName,
         loadConfigByName,
         loadOutputsByName,
+        resolveOutputsPath,
+        setCurrentName,
       ])
         expect(() => operation(name)).toThrow('Invalid deployment name');
       expect(() => saveConfigByName(validConfig, name)).toThrow('Invalid deployment name');
+      expect(() => resolveConfig({ name })).toThrow('Invalid deployment name');
+      expect(fs.existsSync(getConfigRoot())).toBe(false);
     },
   );
+
+  it('does not make a malformed sole configuration the current selection', () => {
+    saveConfigByName(validConfig, 'alpha');
+    fs.renameSync(
+      getConfigPathByName('alpha'),
+      getConfigPathByName('alpha').replace('alpha.json', 'invalid_name.json'),
+    );
+    expect(() => resolveConfig()).toThrow('Invalid deployment name');
+    expect(getCurrentName()).toBeNull();
+  });
 
   it('saves and lists configs by name', () => {
     saveConfigByName(validConfig, 'alpha');

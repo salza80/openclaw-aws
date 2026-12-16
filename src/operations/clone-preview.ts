@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AwsTarget } from '../aws/target.js';
@@ -6,7 +6,7 @@ import { inspectBackup } from './backup.js';
 import { readRecoveryVault, recoveryPassphrase } from './vault.js';
 import { runBackupHelper, runClonePreviewHelper } from '../openclaw/backup-helper.js';
 import { parseVerification, object } from '../openclaw/backup-contract.js';
-import { planRestoreLayout } from '../openclaw/restore-layout.js';
+import { planRestoreLayout, readRestoreManifest } from '../openclaw/restore-layout.js';
 
 /** Fully verified, clean-client preview before creating any target resources.
  * The decrypted archive is temporary and removed before returning the report.
@@ -55,12 +55,7 @@ export async function previewSavedClone(options: {
     )
       throw new Error('Clone native extraction differs from the completed recovery point');
     const moves = planRestoreLayout({
-      manifest: JSON.parse(
-        await readFile(
-          path.join(stagingDirectory, verification.archiveRoot, 'manifest.json'),
-          'utf8',
-        ),
-      ),
+      manifest: await readRestoreManifest(stagingDirectory, verification.archiveRoot),
       capture: point.capture,
       stagingDirectory,
     });

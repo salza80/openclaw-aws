@@ -22,8 +22,12 @@ export function getConfigPathByName(name: string): string {
   return namedPath(getConfigsDir(), name);
 }
 
-function namedPath(directory: string, name: string): string {
+export function assertConfigName(name: string): void {
   if (validateProjectName(name) !== true) throw new ConfigError('Invalid deployment name');
+}
+
+function namedPath(directory: string, name: string): string {
+  assertConfigName(name);
   return path.join(directory, `${name}.json`);
 }
 

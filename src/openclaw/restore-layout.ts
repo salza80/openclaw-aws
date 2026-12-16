@@ -1,7 +1,8 @@
+import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rename, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { object, textField, type CapturedBackup } from './backup-contract.js';
+import { object, parseArchiveRoot, textField, type CapturedBackup } from './backup-contract.js';
 
 const inside = (root: string, value: string) => value === root || value.startsWith(`${root}/`);
 const missing = (error: unknown) =>
@@ -18,6 +19,25 @@ export interface RestoreAssetMove {
   destination: string;
 }
 
+// Both native restore and clean-client preview read from private extraction directories.
+export async function readRestoreManifest(staging: string, archiveRoot: string): Promise<unknown> {
+  const directory = path.join(staging, parseArchiveRoot(archiveRoot));
+  if (!(await lstat(staging)).isDirectory() || !(await lstat(directory)).isDirectory())
+    throw new Error('Expected real archive staging directories');
+  const file = await open(
+    path.join(directory, 'manifest.json'),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1)
+      throw new Error('Expected a regular archive manifest with one link');
+    return JSON.parse(await file.readFile('utf8'));
+  } finally {
+    await file.close();
+  }
+}
+
 /** Use the verified native manifest, rather than reconstructing payload paths. */
 export function planRestoreLayout(options: {
   manifest: unknown;
@@ -29,12 +49,8 @@ export function planRestoreLayout(options: {
   const staging = canonical(options.stagingDirectory);
   const state = `${home}/.openclaw`;
   const manifest = object(options.manifest);
-  const root = textField(manifest.archiveRoot, 256);
-  if (
-    root !== options.capture.verification.archiveRoot ||
-    root.includes('/') ||
-    ['.', '..'].includes(root)
-  )
+  const root = parseArchiveRoot(manifest.archiveRoot);
+  if (root !== options.capture.verification.archiveRoot)
     throw new Error('Restored manifest does not match the verified archive root');
   if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.assets))
     throw new Error('Unsupported native restore manifest');

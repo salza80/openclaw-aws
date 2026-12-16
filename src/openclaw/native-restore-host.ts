@@ -10,7 +10,7 @@ import {
   type CapturedBackup,
 } from './backup-contract.js';
 import { nativeStorageReadConfig } from './storage-config.js';
-import { planRestoreLayout } from './restore-layout.js';
+import { planRestoreLayout, readRestoreManifest } from './restore-layout.js';
 
 /** Native decryption, archive validation and database verification into empty staging.
  * No restored executable, config or plugin is loaded by this step.
@@ -103,12 +103,7 @@ export async function stageNativeRestore(options: {
     )
       throw new Error('Native restored archive differs from the selected completed recovery point');
     phase = 'asset placement plan';
-    const manifest = JSON.parse(
-      await readFile(
-        path.join(options.stagingDirectory, verification.archiveRoot, 'manifest.json'),
-        'utf8',
-      ),
-    );
+    const manifest = await readRestoreManifest(options.stagingDirectory, verification.archiveRoot);
     return {
       verification,
       moves: planRestoreLayout({
